@@ -140,6 +140,8 @@ const app = {
   theme: storeGet("cw-theme", "dark"),
   pendingPair: null,
   confirmFn: null,
+  receiveData: null,
+  receiveDataBusy: false,
   dragName: "",
   lastDate: "",
   feedTimer: 0,
@@ -348,7 +350,7 @@ function schedulePersistFeed() {
   }, FEED_WRITE_DELAY);
 }
 
-// clearPersistedFeed 清空 ~/.copywhere/feed.json 里的历史（「清空显示」时调用）。
+// clearPersistedFeed 清空 ~/.copywhere/feed.json 里的历史（「清屏」时调用）。
 function clearPersistedFeed() {
   if (app.feedTimer) {
     clearTimeout(app.feedTimer);
@@ -1926,6 +1928,76 @@ function toast(message, isErr) {
   setTimeout(() => box.remove(), isErr ? 6000 : 3500);
 }
 
+function updateFeedDataSelection() {
+  const checkboxes = $("feedDataRows").querySelectorAll('input[type="checkbox"]');
+  const selected = $("feedDataRows").querySelectorAll("input:checked").length;
+  $("feedDataSelectAll").disabled = app.receiveDataBusy || checkboxes.length === 0;
+  $("feedDataSelectAll").checked = selected > 0 && selected === checkboxes.length;
+  $("feedDataSelectAll").indeterminate = selected > 0 && selected < checkboxes.length;
+  $("btnCleanFeedData").disabled = app.receiveDataBusy || selected === 0;
+  $("btnCleanFeedData").textContent = selected ? `删除选中文件 (${selected})` : "删除选中文件";
+}
+
+function renderFeedData(message) {
+  const data = app.receiveData;
+  const files = data?.files || [];
+  const minSize = Number($("feedDataMinSize").value) * 1024 ** 2;
+  const matches = Array.from(files.entries()).filter(([, file]) => file.size >= minSize);
+  const matchedBytes = matches.reduce((total, [, file]) => total + file.size, 0);
+  $("feedDataDir").textContent = data?.directory || "";
+  $("feedSummary").innerHTML = data ? `
+    <div><dt>文件总数</dt><dd>${files.length}</dd></div>
+    <div><dt>文件总大小</dt><dd>${esc(fmtBytes(data.totalBytes))}</dd></div>` : "";
+  $("feedDataMatches").textContent = data && minSize ? `筛选结果：${matches.length} 个 · ${fmtBytes(matchedBytes)}` : "";
+  $("feedDataStatus").textContent = message || (data && !matches.length
+    ? files.length ? "没有符合当前大小条件的文件。" : "接收目录中暂无文件。"
+    : "");
+  $("feedDataTable").hidden = matches.length === 0;
+  const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" });
+  $("feedDataRows").innerHTML = matches.map(([index, file]) => `
+    <tr><td><input type="checkbox" value="${index}" aria-label="选择 ${esc(file.path)}"></td>
+      <td>${esc(file.path)}</td><td class="mono">${esc(fmtBytes(file.size))}</td>
+      <td class="mono">${esc(dateFormat.format(new Date(file.modifiedAt)))}</td></tr>`).join("");
+  $("btnRefreshFeedData").disabled = app.receiveDataBusy;
+  $("feedDataMinSize").disabled = !data;
+  updateFeedDataSelection();
+}
+
+async function refreshFeedData(cleanup) {
+  if (app.receiveDataBusy) return;
+  app.receiveDataBusy = true;
+  app.receiveData = null;
+  renderFeedData(cleanup ? "正在清理选中文件…" : "正在读取接收目录…");
+  let message = "";
+  try {
+    if (cleanup) {
+      try {
+        const removed = await call("CleanReceiveData", cleanup.directory, cleanup.files);
+        toast(`已删除 ${removed} 个本地文件`);
+      } catch (e) {
+        toast("部分或全部文件未能删除: " + errText(e), true);
+      }
+    }
+    app.receiveData = await call("ReceiveData");
+  } catch (e) {
+    message = "读取接收目录失败: " + errText(e);
+  } finally {
+    app.receiveDataBusy = false;
+    renderFeedData(message);
+  }
+}
+
+function openFeedData() {
+  $("feedDataBackdrop").hidden = false;
+  refreshFeedData();
+  $("btnCloseFeedData").focus();
+}
+
+function closeFeedData() {
+  $("feedDataBackdrop").hidden = true;
+  $("btnFeedData").focus();
+}
+
 function confirmAction(title, text, okLabel, fn) {
   $("confirmTitle").textContent = title;
   $("confirmText").textContent = text;
@@ -1944,6 +2016,7 @@ async function runConfirm() {
 function closeConfirm() {
   app.confirmFn = null;
   $("confirmBackdrop").hidden = true;
+  if (!$("feedDataBackdrop").hidden) $("btnCloseFeedData").focus();
 }
 
 function showLightbox(src, name, path) {
@@ -2065,7 +2138,7 @@ function bindStaticUI() {
     const msg = favCount > 0
       ? `清空本窗口的时间线显示与历史记录。\n当前有 ${favCount} 条已收藏消息，将自动安全保留。`
       : "清空本窗口的时间线显示与历史记录（不影响对端与已传输的文件）。";
-    confirmAction("清空显示", msg, "清空", () => {
+    confirmAction("清屏", msg, "清空", () => {
       const favs = app.feed.filter((r) => r.fav);
       const timeline = $("timeline");
       const empty = $("feedEmpty");
@@ -2090,6 +2163,27 @@ function bindStaticUI() {
       renderSub();
       syncMini();
     });
+  };
+  $("btnFeedData").onclick = openFeedData;
+  $("btnCloseFeedData").onclick = closeFeedData;
+  $("btnRefreshFeedData").onclick = () => refreshFeedData();
+  $("feedDataMinSize").onchange = () => renderFeedData();
+  $("feedDataRows").onchange = updateFeedDataSelection;
+  $("feedDataSelectAll").onchange = (e) => {
+    for (const checkbox of $("feedDataRows").querySelectorAll('input[type="checkbox"]')) {
+      checkbox.checked = e.target.checked;
+    }
+    updateFeedDataSelection();
+  };
+  $("btnCleanFeedData").onclick = () => {
+    const data = app.receiveData;
+    if (!data || app.receiveDataBusy) return;
+    const checked = $("feedDataRows").querySelectorAll("input:checked");
+    const files = Array.from(checked, (checkbox) => data.files[Number(checkbox.value)]);
+    if (!files.length) return;
+    confirmAction("删除本地同步文件", `将永久删除选中的 ${files.length} 个本地文件，无法撤销。时间线记录和对端数据不受影响。`,
+      "永久删除", () => refreshFeedData({ directory: data.directory, files }));
+    $("btnConfirmCancel").focus();
   };
 
   $("btnCopyPairHint").onclick = () =>
@@ -2126,6 +2220,7 @@ function bindStaticUI() {
   // 任意弹层：点背景关闭（配对弹窗除外——必须明确裁决）
   for (const [id, close] of [
     ["settingsBackdrop", () => ($("settingsBackdrop").hidden = true)],
+    ["feedDataBackdrop", closeFeedData],
     ["confirmBackdrop", closeConfirm],
   ]) {
     $(id).addEventListener("mousedown", (e) => {
@@ -2152,6 +2247,25 @@ function bindStaticUI() {
   // 键盘快捷键
   document.addEventListener("keydown", (e) => {
     const mod = e.ctrlKey || e.metaKey;
+    if (!$("feedDataBackdrop").hidden && $("lightbox").hidden && $("pairBackdrop").hidden) {
+      const confirming = !$("confirmBackdrop").hidden;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (confirming) closeConfirm();
+        else closeFeedData();
+      } else if (e.key === "Tab") {
+        const modal = confirming ? $("confirmBackdrop") : $("feedDataBackdrop");
+        const controls = Array.from(modal.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex='0']"))
+          .filter((control) => control.getClientRects().length);
+        const first = controls[0];
+        const last = controls.at(-1);
+        if (!controls.includes(document.activeElement) || document.activeElement === (e.shiftKey ? first : last)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first)?.focus();
+        }
+      }
+      return;
+    }
     if (mod && e.key.toLowerCase() === "k") {
       e.preventDefault();
       switchView("workspace");
