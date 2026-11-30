@@ -43,6 +43,10 @@ type fakeCore struct {
 	pendingName string
 	pendingOK   bool
 
+	discoverable bool
+	scanned      bool
+	discErr      error // 非 nil 时发现层返回该错误（验证绑定层原样上抛）
+
 	sendFilesCh chan []string
 }
 
@@ -149,6 +153,51 @@ func (f *fakeCore) SetTouchpadSpeed(pct int) {
 }
 func (f *fakeCore) WatchMode() string { return "listener" }
 
+// 设备发现窗口（蓝牙式）：记录调用并返回可控状态，供绑定层测试。
+func (f *fakeCore) SetDiscoverable(on bool) (discovery.Status, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.discErr != nil {
+		return discovery.Status{}, f.discErr
+	}
+	f.discoverable = on
+	st := discovery.Status{Window: 30 * time.Second, PairedTargets: 1}
+	if on {
+		st.Discoverable = true
+		st.DiscoverUntil = time.Now().Add(30 * time.Second)
+	}
+	return st, nil
+}
+
+func (f *fakeCore) ScanNow() (discovery.Status, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.discErr != nil {
+		return discovery.Status{}, f.discErr
+	}
+	f.scanned = true
+	return discovery.Status{
+		Window: 30 * time.Second, Scanning: true,
+		ScanUntil: time.Now().Add(30 * time.Second), Found: 2,
+	}, nil
+}
+
+func (f *fakeCore) DiscoveryStatus() discovery.Status {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := discovery.Status{Window: 30 * time.Second}
+	if f.discoverable {
+		st.Discoverable = true
+		st.DiscoverUntil = time.Now().Add(30 * time.Second)
+	}
+	if f.scanned {
+		st.Scanning = true
+		st.ScanUntil = time.Now().Add(30 * time.Second)
+		st.Found = 2
+	}
+	return st
+}
+
 func (f *fakeCore) SetShellMenu(bool) error { return nil }
 func (f *fakeCore) CopyText(text string) error {
 	f.mu.Lock()
@@ -232,6 +281,61 @@ func TestStateAndPeersView(t *testing.T) {
 	}
 	if !byName["OTHER"].Blocked || byName["OTHER"].Side != "" {
 		t.Fatalf("拒绝状态/布局不符: %+v", byName["OTHER"])
+	}
+}
+
+// TestDiscoveryBindings 绑定层的「可被发现 / 搜索节点」：
+// 返回的视图要带时间戳（前端本地倒计时）与窗口时长，且状态快照同步反映。
+func TestDiscoveryBindings(t *testing.T) {
+	s, core, _ := newTestService(t)
+
+	st, err := s.SetDiscoverable(true)
+	if err != nil {
+		t.Fatalf("SetDiscoverable: %v", err)
+	}
+	if !st.Discoverable || st.DiscoverUntil == "" || st.Window != 30 {
+		t.Fatalf("可被发现视图不符: %+v", st)
+	}
+	if _, err := time.Parse(time.RFC3339, st.DiscoverUntil); err != nil {
+		t.Fatalf("窗口结束时间应为 RFC3339: %v", err)
+	}
+	if st := s.State(); !st.Discoverable || st.DiscoverUntil == "" || st.DiscoveryWindow != 30 {
+		t.Fatalf("状态快照未带上发现窗口: %+v", st)
+	}
+
+	scan, err := s.StartScan()
+	if err != nil {
+		t.Fatalf("StartScan: %v", err)
+	}
+	if !scan.Scanning || scan.ScanUntil == "" || scan.Found != 2 {
+		t.Fatalf("搜索视图不符: %+v", scan)
+	}
+	if st := s.State(); !st.ScanActive || st.ScanUntil == "" || st.ScanFound != 2 {
+		t.Fatalf("状态快照未带上搜索窗口: %+v", st)
+	}
+
+	if _, err := s.SetDiscoverable(false); err != nil {
+		t.Fatalf("关闭可被发现: %v", err)
+	}
+	if st := s.State(); st.Discoverable || st.DiscoverUntil != "" {
+		t.Fatalf("关闭后不应再可被发现，且倒计时字段应为空: %+v", st)
+	}
+	core.mu.Lock()
+	stillOn := core.discoverable
+	core.mu.Unlock()
+	if stillOn {
+		t.Fatal("关闭后可被发现开关应传给核心")
+	}
+
+	// 核心报错必须原样上抛：前端 call() 靠 reject 走错误提示
+	core.mu.Lock()
+	core.discErr = errors.New("发现服务不可用")
+	core.mu.Unlock()
+	if _, err := s.SetDiscoverable(true); err == nil || !strings.Contains(err.Error(), "发现服务不可用") {
+		t.Fatalf("核心错误应原样返回, got %v", err)
+	}
+	if _, err := s.StartScan(); err == nil || !strings.Contains(err.Error(), "发现服务不可用") {
+		t.Fatalf("核心错误应原样返回, got %v", err)
 	}
 }
 

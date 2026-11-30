@@ -53,7 +53,8 @@ func usage() {
   copywhere run [-config 路径]              启动无窗口服务（日志到标准输出，适合服务器 / SSH）
   copywhere wails [-config 路径]            启动服务 + 系统托盘 + Wails v3 桌面窗口
                                             （WebView2；无参数双击 exe 即进入该模式）
-  copywhere nodes [-config 路径] [-wait 4s] 列出在线节点（有实例运行时直接查询该实例）
+  copywhere nodes [-config 路径] [-wait 4s] 列出在线节点（有实例运行时直接查询该实例；
+                                            没有实例时自己发一次「搜索节点」询问）
   copywhere send [-config 路径] [-text 内容] [-wait 4s] [-wait-result] 文件/目录...
                                             立即受理并投送到所有在线节点（不受阈值限制；
                                             有实例运行时打印任务 id，-wait-result 才等待汇总）
@@ -68,9 +69,10 @@ func usage() {
 工作方式:
   - 直接双击 copywhere.exe = 桌面窗口模式（隐藏控制台窗口，托盘常驻 +
     WebView2 窗口；关闭窗口收进托盘，二次启动唤回已有窗口）
-  - 各节点通过 UDP 广播自动发现彼此，无需配置 IP；同一节点多网卡地址自动去重
-  - 配对认证：在窗口「在线节点」点击「配对」，对端确认后即完成，
-    双方交换独立配对令牌（peers.json），可随时解除配对；
+  - 蓝牙式发现：平时不广播；被连接方点「可被发现」开 30 秒窗口，
+    主动方点「搜索节点」在窗口期内询问，找到后点「配对」并在对端确认即完成；
+    已配对设备记住彼此地址，靠低频单播保活自动保持连接（无需再开窗口）
+  - 配对认证：双方交换独立配对令牌（peers.json），可随时解除配对；
     未配对的节点无法传输（共享 token 认证已废弃）
   - run 运行期间，复制（Ctrl+C）小于阈值的文件或文本，会自动推送到所有在线节点
   - 对端收到文件后保存到接收目录并自动写回其剪贴板，直接 Ctrl+V 即可
@@ -324,7 +326,8 @@ func cmdNodes(args []string) error {
 // printPeers 打印节点表；note 用于说明数据来源。
 func printPeers(peers []discovery.Peer, note string) {
 	if len(peers) == 0 {
-		fmt.Println("未发现其他在线节点（确认对端已运行 copywhere、在同一网段、防火墙放行）" + note)
+		fmt.Println("未发现其他在线节点（确认对端已运行 copywhere、在同一网段、防火墙放行；" +
+			"新设备需要一方点「可被发现」、另一方点「搜索节点」）" + note)
 		return
 	}
 	fmt.Printf("发现 %d 个在线节点%s:\n", len(peers), note)
@@ -370,7 +373,8 @@ func cmdSend(args []string) error {
 		return fmt.Errorf("%w\n提示：发现端口 %d/udp 被其它程序占用时无法扫描，请关闭占用者后重试", err, cfg.DiscoveryPort)
 	}
 	if len(peers) == 0 {
-		return fmt.Errorf("未发现在线节点（等待 %s）", *wait)
+		return fmt.Errorf("未发现在线节点（等待 %s）：已配对设备按 peers.json 里的地址直连，"+
+			"新设备需要一方在窗口里点「可被发现」、另一方点「搜索节点」", *wait)
 	}
 	log.Printf("发现 %d 个在线节点，开始发送", len(peers))
 	return app.SendToPeers(cfg, peers, paths, *text)

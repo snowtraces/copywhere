@@ -65,6 +65,9 @@ type PairOffer struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
 	Token string `json:"token"`
+	// TCPPort 是发起方的传输端口：被连接方据此记住完整地址，
+	// 之后靠单播保活直连（旧版本不传该字段，解析为 0）。
+	TCPPort int `json:"tcp_port,omitempty"`
 }
 
 // PairDecision 是被控方对配对请求的裁决。
@@ -130,7 +133,8 @@ type Handlers struct {
 	Authorize func(hdr Header) bool
 	// OnPair 处理配对请求：校验并等待本机用户裁决（可阻塞），
 	// 接受时返回已签发的 PairDecision，拒绝时返回 Accepted=false。
-	OnPair func(offer PairOffer) PairDecision
+	// remoteIP 是发起方来源地址：被连接方据此记住对端，供后续单播保活直连。
+	OnPair func(offer PairOffer, remoteIP string) PairDecision
 	// OnKVM 处理布局同步：把发送方登记为指定侧的 KVM 邻居并即时生效；
 	// 负载 Clear=true 时表示对端取消配置，应把该侧邻居移除。
 	OnKVM func(sync KVMSync) error
@@ -296,7 +300,11 @@ func handlePair(conn net.Conn, br *bufio.Reader, hdr Header, h Handlers, peer st
 		return
 	}
 	log.Printf("收到节点 %q（指纹 %s…）的配对请求", offer.Name, shortID(offer.ID))
-	d := h.OnPair(offer)
+	remoteIP := peer
+	if host, _, err := net.SplitHostPort(peer); err == nil {
+		remoteIP = host
+	}
+	d := h.OnPair(offer, remoteIP)
 	if !d.Accepted {
 		log.Printf("已拒绝节点 %q 的配对请求", offer.Name)
 		writeResp(conn, Response{Error: "pair rejected"})

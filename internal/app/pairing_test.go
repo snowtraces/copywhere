@@ -88,6 +88,21 @@ func TestPairingFlow(t *testing.T) {
 		t.Fatal("PairedList 应各有一条")
 	}
 
+	// 双方都要记住对方的连接地址：之后靠单播保活直连，不必再进发现窗口。
+	// 发起方从节点表拿地址；被连接方从配对请求的来源地址 + 端口拿。
+	if len(ea.IPs) == 0 || ea.IPs[0] != "127.0.0.1" || ea.TCPPort != b.cfg.TransferPort {
+		t.Fatalf("发起方未记住对端地址: %+v", ea)
+	}
+	if len(eb.IPs) == 0 || eb.IPs[0] != "127.0.0.1" || eb.TCPPort != a.cfg.TransferPort {
+		t.Fatalf("被连接方未记住发起方地址: %+v", eb)
+	}
+	if got := a.pairedTargets(); len(got) != 1 || len(got[0].IPs) == 0 || got[0].IPs[0] != "127.0.0.1" {
+		t.Fatalf("配对后应产生单播保活目标, got %+v", got)
+	}
+	if n := a.missingEndpoints(); n != 0 {
+		t.Fatalf("配对后不应再有缺少地址的配对记录, got %d", n)
+	}
+
 	// A 以配对令牌发送文本，B 应能收到
 	a.sendTextPayload("hello-pair")
 	select {

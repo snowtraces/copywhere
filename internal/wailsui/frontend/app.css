@@ -276,6 +276,23 @@ button:focus:not(:focus-visible) { outline: none; }
 }
 .dock-cap::after { content: ""; flex: 1; height: 1px; background: var(--border-dim); }
 
+/* ---------- 蓝牙式发现：可被发现 / 搜索节点 ---------- */
+.disc-bar { display: flex; gap: 6px; }
+.disc-bar .chipbtn { flex: 1; text-align: center; }
+.chipbtn.on {
+  background: var(--accent-weak); border-color: var(--accent);
+  color: var(--accent); font-weight: 600;
+}
+.chipbtn[disabled] { opacity: .55; cursor: not-allowed; }
+.disc-hint {
+  font-size: 10.5px; line-height: 1.6; color: var(--dim);
+  border: 1px dashed var(--border-dim); background: var(--bg); padding: 6px 8px;
+  font-variant-numeric: tabular-nums;
+}
+.disc-hint[hidden] { display: none; }
+.disc-hint b { color: var(--accent); font-weight: 600; }
+.disc-hint.scan { border-color: var(--accent); color: var(--text-2); }
+
 .dev-card {
   position: relative; background: var(--panel); border: 1px solid var(--border);
   padding: 8px 10px; transition: border-color .12s linear, background-color .12s linear;
@@ -896,6 +913,21 @@ html[data-ui-mode="mini"][data-mini-collapsed="1"] body > .toast-wrap { display:
   border: 1px solid var(--border-dim); background: var(--bg-soft); white-space: nowrap;
 }
 .mini-link:hover { color: var(--accent); border-color: var(--accent); }
+.mini-link.accent { border-color: var(--accent); color: var(--accent); }
+.mini-link.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.mini-link[disabled] { opacity: .55; cursor: not-allowed; }
+
+/* 简约面板里的发现入口（默认折叠，点状态条「发现」展开） */
+.mini-disc {
+  flex: none; display: flex; align-items: center; gap: 6px; padding: 5px 10px;
+  background: var(--bg); border-bottom: 1px solid var(--border-dim);
+  font-size: 10.5px; color: var(--dim);
+}
+.mini-disc[hidden] { display: none; }
+.mini-disc-txt {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--faint); font-variant-numeric: tabular-nums;
+}
 
 /* ---------- 在线节点（横向一条，可滚动） ---------- */
 .mini-peers {

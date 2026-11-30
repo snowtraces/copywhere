@@ -60,6 +60,7 @@ func TestFrontendWiring(t *testing.T) {
 		"miniTextBubble", "miniImageBubble", "miniFileBubble",
 		"starSvg", "updateRecordRowFav", "updateMiniRowFav", "toggleRecordFav",
 		"applyFeedFilter", "setFeedFilter", "updateFavBadges", "updateMiniFavBtn", "toggleMiniFavFilter",
+		"renderDiscovery", "toggleDiscoverable", "startScan", "readDisc", "remainingSec", "syncDiscTicker",
 	}
 	for _, name := range critical {
 		defined := regexp.MustCompile(`(?m)^(?:async\s+)?function\s+` + regexp.QuoteMeta(name) + `\s*\(`).MatchString(js)

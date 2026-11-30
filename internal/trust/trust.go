@@ -22,6 +22,12 @@ type Entry struct {
 	PairToken string    `json:"pair_token"` // 本节点签发给该对端的令牌
 	PeerToken string    `json:"peer_token"` // 该对端签发给本节点的令牌
 	PairedAt  time.Time `json:"paired_at"`
+
+	// IPs / TCPPort 是最近一次见到的对端地址，用于**已配对节点的单播保活**：
+	// 双方都不再广播后，只能靠记住的地址互相 ping（蓝牙式"已配对直接重连"）。
+	// 旧版本配对记录没有这两个字段，首次启动时退回临时发现窗口补齐。
+	IPs     []string `json:"ips,omitempty"`
+	TCPPort int      `json:"tcp_port,omitempty"`
 }
 
 // Paired 是带节点指纹的列表视图。
@@ -75,14 +81,53 @@ func (s *Store) Has(id string) bool {
 }
 
 // Add 新增/覆盖一条配对记录并立即落盘。
+// 同一节点重新配对时保留上次记下的地址：那是已验证可达的路径，不必再等发现。
 func (s *Store) Add(id, name, pairToken, peerToken string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	old := s.entries[id]
 	s.entries[id] = Entry{
 		Name: name, PairToken: pairToken, PeerToken: peerToken,
-		PairedAt: time.Now(),
+		PairedAt: time.Now(), IPs: old.IPs, TCPPort: old.TCPPort,
 	}
 	return s.save()
+}
+
+// UpdateEndpoint 记住对端最近一次可达的地址（发现层解析出来的全部 IP 与传输端口），
+// 已配对节点之后靠它单播保活。地址没变化时不写盘——保活是周期性的，
+// 不能每 5 秒重写一次 peers.json。changed 表示是否真的落盘。
+func (s *Store) UpdateEndpoint(id string, ips []string, tcpPort int) (changed bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.entries[id]
+	if !ok {
+		return false, nil
+	}
+	// 端口 0 表示来源不知道端口（旧版本配对请求不带 tcp_port）：
+	// 保留已记住的端口，别把可用的连接信息抹掉。
+	if tcpPort <= 0 {
+		tcpPort = e.TCPPort
+	}
+	if e.TCPPort == tcpPort && sameStrings(e.IPs, ips) {
+		return false, nil
+	}
+	e.IPs = append([]string(nil), ips...)
+	e.TCPPort = tcpPort
+	s.entries[id] = e
+	return true, s.save()
+}
+
+// sameStrings 比较两个字符串切片是否等值（顺序敏感：地址本身已按优选排序）。
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Remove 删除一条配对记录（吊销）并立即落盘。

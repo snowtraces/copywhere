@@ -125,6 +125,9 @@ type App struct {
 	cancel context.CancelFunc
 	kvmSvc *kvm.Service // 当前 KVM 服务（窗口可热启停，未启用时为 nil）
 
+	discMu sync.Mutex       // 保护 disc
+	disc   *discovery.Agent // 发现服务（可被发现窗口 / 搜索节点 / 已配对保活）
+
 	kvmMu     sync.Mutex         // 保护 kvmSvc / kvmCancel 的热启停
 	kvmCancel context.CancelFunc // KVM 服务子 context（停用时取消以关闭监听）
 
@@ -379,24 +382,27 @@ func Start(ctx context.Context, cfg *config.Config, opts Options) (*App, error) 
 			log.Printf("传输服务异常退出: %v", err)
 		}
 	}()
-	go func() {
-		interval := time.Duration(cfg.AnnounceSec) * time.Second
-		// 节点名经 nameFn 每次广播时取当前值：窗口改名下一次广播即生效。
-		// caps 公告本机能力：对端据此决定是否发送 rich 富文本。
-		if err := discovery.RunDynamic(runCtx, cfg.DiscoveryPort, cfg.TransferPort, interval,
-			func() string { return a.cfg.NodeName }, a.selfID, a.store, discovery.CapRich); err != nil {
-			log.Printf("节点发现异常退出: %v", err)
-		}
-	}()
+	// 发现服务：平时不广播，只在窗口期（可被发现 / 搜索节点）发包；
+	// 已配对节点靠 peers.json 里记住的地址单播保活，等价于蓝牙"已配对直接重连"。
+	// 同步构造（绑定端口）后再起收发循环：窗口一打开点按钮就能发包/应答。
+	if err := a.startDiscovery(runCtx); err != nil {
+		log.Printf("节点发现启动失败: %v（已配对设备将无法保持在线，请检查端口占用）", err)
+	}
+	go a.endpointLoop(runCtx)
 	go a.flushLoop(runCtx)
 	// 运行时看门狗（借鉴 MWB 的诊断思路）：关键循环周期性心跳，
 	// 超期未更新即转储全部 goroutine 堆栈到诊断环，窗口可通过 diag.Snap 读取。
 	// 预算给得宽：monitor/flush 触发的是多节点同步 IO，正常也可能耗时数分钟。
 	diag.StartWatchdog(runCtx, 10*time.Second, func(name string) time.Duration {
 		switch name {
-		case "announce":
-			// 预算跟随可配置的广播间隔，防止用户调大 AnnounceSec 后每轮误判卡死
-			if b := 3 * time.Duration(cfg.AnnounceSec) * time.Second; b > 20*time.Second {
+		case "discovery":
+			// 发现循环的节拍 = max(窗口内广播间隔, 已配对保活间隔)：预算按最慢的节拍算，
+			// 防止用户把间隔调大后每轮都误判卡死。
+			beat := time.Duration(cfg.AnnounceSec) * time.Second
+			if k := cfg.KeepaliveInterval(); k > beat {
+				beat = k
+			}
+			if b := 3 * beat; b > 20*time.Second {
 				return b
 			}
 			return 20 * time.Second
@@ -473,6 +479,181 @@ func (a *App) Wait() error {
 
 // Peers 返回当前在线节点快照。
 func (a *App) Peers() []discovery.Peer { return a.store.Alive(a.ttl()) }
+
+// ---------- 设备发现（蓝牙式：窗口期广播 + 搜索 + 已配对保活） ----------
+
+// startDiscovery 构造并启动发现服务；ctx 结束时收发一并停止。
+//
+// 与旧版"永久 2 秒广播"的区别：平时完全安静，只有窗口期（可被发现 / 搜索节点）
+// 才发包，已配对节点改为按 peers.json 里记住的地址单播保活。这样同网段的其他
+// copywhere（以及旁路抓包的工具）不会被持续的广播打扰，也不会互相"打架"。
+func (a *App) startDiscovery(ctx context.Context) error {
+	agent, err := discovery.New(discovery.Options{
+		UDPPort:   a.cfg.DiscoveryPort,
+		TCPPort:   a.cfg.TransferPort,
+		SelfID:    a.selfID,
+		Interval:  time.Duration(a.cfg.AnnounceSec) * time.Second,
+		Keepalive: a.cfg.KeepaliveInterval(),
+		Window:    a.cfg.DiscoverWindow(),
+		// 节点名每次发包时取当前值：窗口改名后下一个包（公告/保活）即生效
+		Name:  func() string { return a.cfg.NodeName },
+		Store: a.store,
+		// caps 公告本机能力：对端据此决定是否发送 rich 富文本
+		Caps:     []string{discovery.CapRich},
+		Paired:   a.pairedTargets,
+		IsPaired: func(id string) bool { return a.trust.Has(id) },
+	})
+	if err != nil {
+		return err
+	}
+	a.discMu.Lock()
+	a.disc = agent
+	a.discMu.Unlock()
+
+	go func() {
+		if err := agent.Run(ctx); err != nil {
+			// Run 只在重试仍失败时返回错误：此时必须让上层知道发现服务已不可用，
+			// 否则界面会一直"操作成功"却收不到任何包。
+			log.Printf("节点发现异常退出: %v（请重启 copywhere 或检查防火墙/端口）", err)
+			a.discMu.Lock()
+			if a.disc == agent {
+				a.disc = nil
+			}
+			a.discMu.Unlock()
+		}
+	}()
+
+	// 旧版本（≤v0.6.x）的配对记录里没有对端地址：双方都不再广播后无从重连，
+	// 这时代替用户自动开一次发现窗口（双方都会这么做，最迟一个窗口后即补齐地址）。
+	if n := a.missingEndpoints(); n > 0 {
+		w := a.cfg.DiscoverWindow()
+		log.Printf("有 %d 个已配对设备缺少连接地址（旧版本配对记录），临时开启 %s 发现窗口用于恢复连接；"+
+			"若窗口结束仍未补齐，请双方各点一次「可被发现 / 搜索节点」", n, w)
+		agent.SetDiscoverable(true, w)
+	}
+	return nil
+}
+
+// agent 返回运行中的发现服务（未启动时 nil）。
+func (a *App) agent() *discovery.Agent {
+	a.discMu.Lock()
+	defer a.discMu.Unlock()
+	return a.disc
+}
+
+// SetDiscoverable 打开/关闭「可被发现」窗口：窗口内本机才广播自身、才应答搜索。
+// 这就是"被连接方点击可被发现"的入口（默认 30s，见 discovery_window_sec）。
+func (a *App) SetDiscoverable(on bool) (discovery.Status, error) {
+	ag := a.agent()
+	if ag == nil {
+		return discovery.Status{}, errors.New("发现服务不可用（发现端口被占用或服务已退出）")
+	}
+	return ag.SetDiscoverable(on, a.cfg.DiscoverWindow()), nil
+}
+
+// ScanNow 发起一次「搜索节点」：窗口内周期性发出询问，只有点击过「可被发现」
+// 的节点会应答；发现结果进入节点表（含 2 分钟保留期），可直接点「配对」。
+func (a *App) ScanNow() (discovery.Status, error) {
+	ag := a.agent()
+	if ag == nil {
+		return discovery.Status{}, errors.New("发现服务不可用（发现端口被占用或服务已退出）")
+	}
+	return ag.Scan(a.cfg.DiscoverWindow()), nil
+}
+
+// DiscoveryStatus 返回发现窗口状态（窗口剩余、本次搜索发现数）。
+func (a *App) DiscoveryStatus() discovery.Status {
+	if ag := a.agent(); ag != nil {
+		return ag.Status()
+	}
+	// 服务未起时也要给出"有多少已配对设备在等保活"，否则界面会误显示 0 台。
+	return discovery.Status{
+		Window:        a.cfg.DiscoverWindow(),
+		PairedTargets: len(targetsFromTrust(a.trust)),
+	}
+}
+
+// pairedTargets 返回已配对节点记住的地址（单播保活目标）。
+func (a *App) pairedTargets() []discovery.Target {
+	return targetsFromTrust(a.trust)
+}
+
+// targetsFromTrust 把配对记录转成发现层的保活目标；没有地址的记录跳过
+// （旧版本配对记录，等发现窗口补齐）。
+func targetsFromTrust(tr *trust.Store) []discovery.Target {
+	list := tr.List()
+	out := make([]discovery.Target, 0, len(list))
+	for _, e := range list {
+		if len(e.IPs) == 0 {
+			continue
+		}
+		out = append(out, discovery.Target{IPs: e.IPs})
+	}
+	return out
+}
+
+// missingEndpoints 返回缺少连接地址的已配对节点数（旧版本配对记录）。
+func (a *App) missingEndpoints() int {
+	n := 0
+	for _, e := range a.trust.List() {
+		if len(e.IPs) == 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// endpointLoop 周期性把节点表里学到的最新地址写回 peers.json：
+// 对端换了 IP（DHCP / 换网）后，下次启动仍能直接单播保活，不必重新发现。
+func (a *App) endpointLoop(ctx context.Context) {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			a.syncPeerEndpoints()
+		}
+	}
+}
+
+// syncPeerEndpoints 同步全部已配对节点的连接地址（无变化时不写盘）。
+func (a *App) syncPeerEndpoints() {
+	for _, p := range a.store.Alive(a.ttl()) {
+		if !a.trust.Has(p.ID) || len(p.IPs) == 0 {
+			continue
+		}
+		changed, err := a.trust.UpdateEndpoint(p.ID, p.IPs, p.TCPPort)
+		if err != nil {
+			log.Printf("记录节点 %q 的连接地址失败: %v", p.Name, err)
+			continue
+		}
+		if changed {
+			log.Printf("已记住节点 %q 的连接地址 %s:%d（已配对设备之后无需再进发现窗口）",
+				p.Name, p.Primary(), p.TCPPort)
+		}
+	}
+}
+
+// persistEndpoint 立刻把某个已配对节点的当前地址写入 peers.json（配对成功时调用）。
+func (a *App) persistEndpoint(id string) {
+	for _, p := range a.store.Alive(a.ttl()) {
+		if p.ID != id || len(p.IPs) == 0 {
+			continue
+		}
+		changed, err := a.trust.UpdateEndpoint(p.ID, p.IPs, p.TCPPort)
+		if err != nil {
+			log.Printf("记录节点 %q 的连接地址失败: %v", p.Name, err)
+			return
+		}
+		if changed {
+			log.Printf("已记住节点 %q 的连接地址 %s:%d（之后无需再进发现窗口）",
+				p.Name, p.Primary(), p.TCPPort)
+		}
+		return
+	}
+}
 
 // SelfName 返回本机节点显示名。
 func (a *App) SelfName() string { return a.cfg.NodeName }
@@ -665,7 +846,7 @@ func (a *App) PairWith(id string) error {
 		return fmt.Errorf("生成配对令牌失败: %w", err)
 	}
 	offer, _ := json.Marshal(transport.PairOffer{
-		ID: a.selfID, Name: a.cfg.NodeName, Token: issueToken,
+		ID: a.selfID, Name: a.cfg.NodeName, Token: issueToken, TCPPort: a.cfg.TransferPort,
 	})
 	data := offer
 	var lastErr error
@@ -680,6 +861,12 @@ func (a *App) PairWith(id string) error {
 		if err == nil && resp.OK {
 			if err := a.trust.Add(id, resp.PeerName, issueToken, resp.Token); err != nil {
 				return fmt.Errorf("保存配对记录失败: %w", err)
+			}
+			// 已配对：撤掉"主动发现"的保留期，之后严格按 TTL 判在线/离线
+			a.store.ClearHold(id)
+			// 记住对端地址：之后双方靠单播保活维持在线，不必再进发现窗口
+			if _, err := a.trust.UpdateEndpoint(id, peer.IPs, peer.TCPPort); err != nil {
+				log.Printf("记录节点 %q 的连接地址失败: %v", peer.Name, err)
 			}
 			a.rejectedMu.Lock()
 			delete(a.rejected, id)
@@ -705,9 +892,19 @@ func (a *App) PairWith(id string) error {
 
 // onPairRequest 是传输层的配对回调：登记待裁决请求并通知窗口，
 // 然后阻塞等待本机用户在窗口中接受/拒绝（或超时自动拒绝）。
-func (a *App) onPairRequest(offer transport.PairOffer) transport.PairDecision {
+// remoteIP 是发起方来源地址：记进节点表，配对成功后才能单播保活直连。
+func (a *App) onPairRequest(offer transport.PairOffer, remoteIP string) transport.PairDecision {
 	if offer.ID == "" || offer.ID == a.selfID || offer.Token == "" {
 		return transport.PairDecision{Accepted: false}
+	}
+	if remoteIP != "" {
+		// 记进节点表：本机用户能看到"谁在请求配对"，接受后还能直接单播保活。
+		// 已配对的老朋友不加保留期（严格按 TTL 判在线）。
+		hold := discovery.FoundHold
+		if a.trust.Has(offer.ID) {
+			hold = 0
+		}
+		a.store.UpsertFound(offer.ID, offer.Name, remoteIP, offer.TCPPort, "", nil, hold)
 	}
 	ch := make(chan transport.PairDecision, 1)
 	req := &pairRequest{offer: offer, reply: ch, expires: time.Now().Add(pairPendingTTL)}
@@ -766,6 +963,10 @@ func (a *App) RespondPair(accept bool) error {
 	req.reply <- transport.PairDecision{
 		Accepted: true, Token: issueToken, ID: a.selfID, Name: a.cfg.NodeName,
 	}
+	// 已配对：撤掉"主动发现"的保留期，并记住发起方地址
+	// （本机作为被连接方，之后靠单播保活与对端保持在线）
+	a.store.ClearHold(req.offer.ID)
+	a.persistEndpoint(req.offer.ID)
 	return nil
 }
 
@@ -1460,7 +1661,13 @@ func resultOf(p discovery.Peer, name string, size int64, resp transport.Response
 }
 
 func (a *App) ttl() time.Duration {
-	return time.Duration(a.cfg.PeerTTLSec) * time.Second
+	ttl := time.Duration(a.cfg.PeerTTLSec) * time.Second
+	// 兜底：TTL 至少要容得下两轮保活，否则用户把 peer_ttl_sec 调得比保活间隔还小
+	// 时，已配对设备会在列表里反复上下线。
+	if k := a.cfg.KeepaliveInterval(); ttl < 2*k {
+		ttl = 2 * k
+	}
+	return ttl
 }
 
 // retryableIDs 返回本轮需要补发的节点指纹：投递失败、且未因 token 不一致被暂停。
@@ -1563,7 +1770,8 @@ func (a *App) flushLoop(ctx context.Context) {
 
 // ---------- 命令行辅助 ----------
 
-// ScanPeers 在 ctx 时限内广播并收集在线节点。
+// ScanPeers 在 ctx 时限内搜索节点：向全网发出询问（只有「可被发现」的节点应答），
+// 同时用 peers.json 里记住的地址给已配对节点发保活 ping（它们不需要进发现窗口）。
 //
 // 发现端口被占用（最常见：桌面窗口/run 实例正在运行）时会返回 error 而不是
 // 空列表——早期版本把绑定失败静默吞掉，命令行只能打印"未发现在线节点"，
@@ -1572,19 +1780,42 @@ func ScanPeers(ctx context.Context, cfg *config.Config) ([]discovery.Peer, error
 	id := nodeID()
 	store := discovery.NewStore(id)
 	store.SetLocalSubnets(localSubnets())
-	interval := time.Duration(cfg.AnnounceSec) * time.Second
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- discovery.Run(ctx, cfg.DiscoveryPort, cfg.TransferPort, interval, cfg.NodeName, id, store)
-	}()
-	select {
-	case err := <-errCh:
-		if err != nil {
-			return nil, err
-		}
-	case <-ctx.Done():
+	// 已配对节点直接按 peers.json 里的地址保活；地址缺失的（旧版配对记录）
+	// 只能等对方也开启「可被发现」，属于升级期的过渡状态。
+	trPath := filepath.Join(filepath.Dir(cfgPathOr(cfg)), "peers.json")
+	tr, err := trust.Load(trPath)
+	if err != nil {
+		tr = trust.New(trPath)
 	}
+	agent, err := discovery.New(discovery.Options{
+		UDPPort:   cfg.DiscoveryPort,
+		TCPPort:   cfg.TransferPort,
+		SelfID:    id,
+		Interval:  time.Duration(cfg.AnnounceSec) * time.Second,
+		Keepalive: cfg.KeepaliveInterval(),
+		Window:    cfg.DiscoverWindow(),
+		Name:      func() string { return cfg.NodeName },
+		Store:     store,
+		Caps:      []string{discovery.CapRich},
+		Paired:    func() []discovery.Target { return targetsFromTrust(tr) },
+		IsPaired:  tr.Has,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer agent.Close()
+	go func() { _ = agent.Run(ctx) }()
+	agent.Scan(0) // 询问 + 启动即保活（Run 里发过一次 ping）
+	<-ctx.Done()  // 等搜索窗口/命令行预算走完，期间陆续有应答进入节点表
 	return store.Alive(time.Duration(cfg.PeerTTLSec) * time.Second), nil
+}
+
+// cfgPathOr 返回配置文件的真实路径（cfg.Path 为空时退回默认路径）。
+func cfgPathOr(cfg *config.Config) string {
+	if cfg != nil && cfg.Path != "" {
+		return cfg.Path
+	}
+	return config.DefaultPath()
 }
 
 // SendToPeers 一次性把文件或文本发送到给定节点（不受自动同步阈值限制，不重试）。
@@ -1638,7 +1869,8 @@ func printBanner(cfg *config.Config) {
 	log.Printf("接收目录: %s", cfg.ReceiveDir)
 	log.Printf("自动回贴剪贴板: %v，文本同步: %v", cfg.AutoPaste, cfg.TextSync)
 	log.Printf("本机地址: %s", strings.Join(localIPs(), ", "))
-	log.Printf("复制小于阈值的文件/文本即自动同步到所有在线节点；按 Ctrl+C 退出")
+	log.Printf("发现方式（蓝牙式）：已配对设备按记住的地址自动保持连接；新设备需一方点「可被发现」、另一方点「搜索节点」")
+	log.Printf("复制小于阈值的文件/文本即自动同步到所有已配对在线节点；按 Ctrl+C 退出")
 }
 
 // localAddrs 返回本机所有非环回 IPv4 地址及其网段，已按地址去重。
