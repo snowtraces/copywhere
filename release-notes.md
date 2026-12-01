@@ -24,9 +24,9 @@
 - **设置页「关于」新增「消息库」一行**，直接显示数据库文件路径。
 
 ### 升级说明
-- 首次启动会自动把旧版 `feed.json` / `favorites.json` 导入新库，并把原文件改名为
-  `feed.json.bak` / `favorites.json.bak`（保留原始数据，也不会重复导入）。导入失败时
-  保留原文件，下次启动重试。
+- 启动时自动检测旧版 `feed.json` / `favorites.json`（含早期版本留下的 `*.json.bak`），
+  按消息 ID 幂等导入新库，**迁移成功后直接删除旧文件**，之后不再读写它们；文件损坏时
+  原样保留，下次启动重试。
 
 ### 系统要求
 - 依赖系统 WebView2 运行时（Windows 10 1803+ / Windows 11 一般已预装；若缺失请安装 Microsoft Edge WebView2 Runtime）。

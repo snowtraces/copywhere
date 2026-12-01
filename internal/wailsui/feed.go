@@ -137,84 +137,124 @@ func deriveTS(r panel.FileView) int64 {
 	return 0
 }
 
-// migrateLegacyMessages 把旧版 feed.json / favorites.json 导入数据库。
+// legacySource 是一个旧版 JSON 数据源（feed.json / favorites.json，以及早期版本
+// 改名留下的 *.json.bak）。
+type legacySource struct {
+	path    string
+	records []panel.FileView // 解析出的记录
+	ok      bool             // 文件存在且解析成功：迁移后可以安全删除
+}
+
+// detectLegacySources 检测旧版 JSON 数据源。文件不存在时 ok=false 且 records 为空，
+// 调用方据此判断"有没有需要迁移的东西"。
+func detectLegacySources(cfgPath string) []legacySource {
+	var out []legacySource
+	for _, name := range []string{legacyFeedName, legacyFavName} {
+		for _, path := range []string{
+			legacyFilePath(cfgPath, name),
+			legacyFilePath(cfgPath, name+".bak"), // 早期版本迁移后留下的备份
+		} {
+			records, ok := readLegacyRecords(path)
+			out = append(out, legacySource{path: path, records: records, ok: ok})
+		}
+	}
+	return out
+}
+
+// migrateLegacyMessages 在启动时检测并迁移旧版 JSON 消息，迁移成功后清理旧文件。
 //
-// 只在数据库还是空的时候执行一次：导入成功后把两个文件改名成 *.json.bak，
-// 既保留用户原始数据，也保证后续启动不会再重复导入。
+// 两点保证：
+//   - **幂等**：按主键 INSERT OR IGNORE，已经在库里的记录不会重复导入，所以即使库里
+//     已有数据也会照样扫一遍旧文件（老版本后来又写过 feed.json 的情况也能补齐）；
+//   - **迁移后才清理**：只有解析成功、且写入数据库没有报错的文件才会被删除；
+//     解析失败（损坏）的文件原样保留，下次启动再试。
 func migrateLegacyMessages(st *store.Store, cfgPath string) {
 	if st == nil {
 		return
 	}
-	if n, err := st.Count(); err != nil || n > 0 {
-		return // 库里已有数据：说明早就迁移过或已是新版
+	sources := detectLegacySources(cfgPath)
+	total := 0
+	for _, src := range sources {
+		if src.ok {
+			total += len(src.records)
+		}
 	}
-	feedPath := legacyFilePath(cfgPath, legacyFeedName)
-	favPath := legacyFilePath(cfgPath, legacyFavName)
-
-	feed := readLegacyRecords(feedPath)
-	favs := readLegacyRecords(favPath)
-	if len(feed) == 0 && len(favs) == 0 {
+	if total == 0 {
+		// 没有旧文件（或全部解析失败）：什么都不做
 		return
 	}
 
 	// 收藏文件里的记录先入库并打上 fav；feed 里的记录补齐时间线内容，
 	// 收藏文件里独有的记录也一并入库（历史版本允许收藏在 feed 被清理后仍单独存在）。
-	favIDs := make(map[string]struct{}, len(favs))
-	merged := make([]store.Message, 0, len(feed)+len(favs))
-	seen := make(map[string]struct{}, len(feed)+len(favs))
-	for _, r := range favs {
-		m := viewToStore(r)
-		if _, ok := seen[m.ID]; ok {
+	favIDs := make(map[string]struct{}, total)
+	merged := make([]store.Message, 0, total)
+	seen := make(map[string]struct{}, total)
+	for _, src := range sources {
+		if !src.ok {
 			continue
 		}
-		seen[m.ID] = struct{}{}
-		favIDs[m.ID] = struct{}{}
-		m.Fav = true
-		merged = append(merged, m)
+		isFav := strings.HasSuffix(strings.ToLower(src.path), strings.ToLower(legacyFavName)) ||
+			strings.HasSuffix(strings.ToLower(src.path), strings.ToLower(legacyFavName)+".bak")
+		for _, r := range src.records {
+			m := viewToStore(r)
+			// 同一 ID 出现多次时，只要任意一份带收藏标记就以收藏为准
+			if _, ok := seen[m.ID]; ok {
+				if isFav {
+					favIDs[m.ID] = struct{}{}
+					for i := range merged {
+						if merged[i].ID == m.ID {
+							merged[i].Fav = true
+							break
+						}
+					}
+				}
+				continue
+			}
+			seen[m.ID] = struct{}{}
+			if isFav {
+				favIDs[m.ID] = struct{}{}
+				m.Fav = true
+			} else if _, ok := favIDs[m.ID]; ok {
+				m.Fav = true
+			}
+			merged = append(merged, m)
+		}
 	}
-	for _, r := range feed {
-		m := viewToStore(r)
-		if _, ok := seen[m.ID]; ok {
-			continue
-		}
-		seen[m.ID] = struct{}{}
-		if _, ok := favIDs[m.ID]; ok {
-			m.Fav = true
-		}
-		merged = append(merged, m)
+	if len(merged) == 0 {
+		return
 	}
 
-	n, err := st.UpsertMany(merged)
+	inserted, err := st.UpsertMany(merged)
 	if err != nil {
 		log.Printf("迁移旧消息文件到数据库失败（保持原文件，下次启动重试）: %v", err)
 		return
 	}
-	log.Printf("已把旧版 JSON 消息迁移进数据库：导入 %d 条（feed.json %d 条 / favorites.json %d 条）",
-		n, len(feed), len(favs))
-	for _, p := range []string{feedPath, favPath} {
-		if _, err := os.Stat(p); err != nil {
+	log.Printf("检测到旧版 JSON 消息：迁移 %d 条（新写入 %d 条）", len(merged), inserted)
+
+	// 迁移成功：清理旧文件（含早期版本留下的 *.bak），运行期不再读写它们。
+	for _, src := range sources {
+		if !src.ok {
+			continue // 解析失败的不删，留给下次重试
+		}
+		if err := os.Remove(src.path); err != nil && !os.IsNotExist(err) {
+			log.Printf("清理旧消息文件 %s 失败: %v", src.path, err)
 			continue
 		}
-		backup := p + ".bak"
-		_ = os.Remove(backup) // Windows 上 rename 不覆盖已存在的目标
-		if err := os.Rename(p, backup); err != nil {
-			log.Printf("备份旧消息文件 %s 失败: %v", p, err)
-			continue
-		}
-		log.Printf("旧消息文件已备份为 %s", backup)
+		log.Printf("已清理旧消息文件 %s", src.path)
 	}
 }
 
-// readLegacyRecords 读取旧版 JSON 记录文件；不存在或损坏时返回 nil。
-func readLegacyRecords(path string) []panel.FileView {
+// readLegacyRecords 读取旧版 JSON 记录文件；不存在或损坏时返回 (nil, false)。
+// ok=false 表示"这个文件没有被成功读取"，调用方不应删除它。
+func readLegacyRecords(path string) ([]panel.FileView, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var list []panel.FileView
 	if err := json.Unmarshal(data, &list); err != nil {
 		log.Printf("读取旧消息文件 %s 失败（可能已损坏，已跳过迁移）: %v", path, err)
-		return nil
+		return nil, false
 	}
 	for i := range list {
 		panel.EnsureRecordID(&list[i])
@@ -222,7 +262,7 @@ func readLegacyRecords(path string) []panel.FileView {
 			list[i].TS = deriveTS(list[i])
 		}
 	}
-	return list
+	return list, true
 }
 
 // truncateRunes 按字符裁剪正文（与 store 内部同一口径）。

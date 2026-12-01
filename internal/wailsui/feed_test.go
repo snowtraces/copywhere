@@ -402,17 +402,81 @@ func TestLegacyJSONMigration(t *testing.T) {
 		t.Fatalf("迁移后时间线 = %d 条，期望 3", got)
 	}
 
-	// 旧文件已改名备份，避免重复导入
+	// 迁移成功后旧文件被清理（不留 .bak），运行期不再依赖它们
 	for _, p := range []string{
 		legacyFilePath(cfg.Path, legacyFeedName),
 		legacyFilePath(cfg.Path, legacyFavName),
 	} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Errorf("旧文件 %s 应已被改名", filepath.Base(p))
+			t.Errorf("旧文件 %s 应在迁移后被清理", filepath.Base(p))
 		}
-		if _, err := os.Stat(p + ".bak"); err != nil {
-			t.Errorf("旧文件的备份 %s.bak 不存在: %v", filepath.Base(p), err)
+		if _, err := os.Stat(p + ".bak"); !os.IsNotExist(err) {
+			t.Errorf("迁移不应再留下备份 %s.bak", filepath.Base(p))
 		}
+	}
+
+	// 再次启动：旧文件已没了，库里条数不变（不会重复导入）
+	cfgPath := svc.cfgPath
+	svc.Close()
+	svc2 := NewService(newFakeCore(), cfg, cfgPath, panel.NewBus())
+	defer svc2.Close()
+	if n, _ := svc2.msgDB.Count(); n != 3 {
+		t.Fatalf("二次启动后条数 = %d，期望 3", n)
+	}
+}
+
+func TestLegacyBakFilesAreMigratedThenRemoved(t *testing.T) {
+	// 早期版本迁移时把旧文件改名成 *.json.bak：同样要检测、导入并清理掉。
+	dir := t.TempDir()
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatalf("config.Default: %v", err)
+	}
+	cfg.Path = filepath.Join(dir, "config.json")
+	bak := legacyFilePath(cfg.Path, legacyFeedName) + ".bak"
+	writeJSON(t, bak, []panel.FileView{
+		{ID: "msg_old", Date: "2026-11-20", Time: "08:00:00", Name: "old.txt", Size: 7},
+	})
+
+	svc := NewService(newFakeCore(), cfg, cfg.Path, panel.NewBus())
+	defer svc.Close()
+
+	if n, _ := svc.msgDB.Count(); n != 1 {
+		t.Fatalf("从 .bak 迁移后条数 = %d，期望 1", n)
+	}
+	if _, err := os.Stat(bak); !os.IsNotExist(err) {
+		t.Fatalf("迁移后 .bak 应被清理: %v", err)
+	}
+}
+
+func TestLegacyRecordsMergeIntoExistingDatabase(t *testing.T) {
+	// 库里已有数据时也要扫旧文件：老版本后来又写过 feed.json 的情况能补齐，
+	// 已存在的记录按主键去重（幂等）。
+	dir := t.TempDir()
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatalf("config.Default: %v", err)
+	}
+	cfg.Path = filepath.Join(dir, "config.json")
+
+	// 第一次启动：库里写入一条
+	svc := NewService(newFakeCore(), cfg, cfg.Path, panel.NewBus())
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli(), Name: "内存里的一条", Text: true, Detail: "x"})
+	cfgPath := svc.cfgPath
+	svc.Close()
+
+	// 之后旧文件才出现（模拟老版本又写了一笔）
+	writeJSON(t, legacyFilePath(cfgPath, legacyFeedName), []panel.FileView{
+		{ID: "msg_a", Date: "2026-11-13", Time: "09:00:00", Name: "a.txt", Size: 1},
+	})
+
+	svc2 := NewService(newFakeCore(), cfg, cfgPath, panel.NewBus())
+	defer svc2.Close()
+	if n, _ := svc2.msgDB.Count(); n != 2 {
+		t.Fatalf("合并旧文件后条数 = %d，期望 2", n)
+	}
+	if _, err := os.Stat(legacyFilePath(cfgPath, legacyFeedName)); !os.IsNotExist(err) {
+		t.Fatal("迁移后旧文件应被清理")
 	}
 }
 
