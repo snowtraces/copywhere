@@ -266,6 +266,63 @@ func TestSaveFavoritesAndFeedSync(t *testing.T) {
 	}
 }
 
+func TestFavoriteFileSurvivesReceiveCleanup(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Path, cfg.ReceiveDir = filepath.Join(dir, "config.json"), dir
+	path := filepath.Join(dir, "sample.txt")
+	if err := os.WriteFile(path, []byte("attachment"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewService(newFakeCore(), cfg, cfg.Path, panel.NewBus())
+	r := panel.FileView{ID: "sample", In: true, Name: "sample.txt", Path: path}
+	s.appendFeedRecord(r)
+	favorite, err := s.SetFavorite(r, true)
+	if err != nil || favorite.FavoritePath == "" || favorite.FavoritePath == path {
+		t.Fatalf("没有保存独立副本: %+v %v", favorite, err)
+	}
+	received, err := s.ReceiveData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range received.Files {
+		if inDir(s.favoriteDir(), filepath.Join(dir, f.Path)) {
+			t.Fatal("接收目录列表中出现了收藏副本")
+		}
+		if f.Path == "sample.txt" {
+			if n, err := s.CleanReceiveData(dir, []ReceiveDataFile{f}); err != nil || n != 1 {
+				t.Fatalf("删除原文件: %d, %v", n, err)
+			}
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("原文件仍存在: %v", err)
+	}
+	s.FlushFeed()
+	s = NewService(newFakeCore(), cfg, cfg.Path, panel.NewBus())
+	favorites := s.Favorites()
+	if len(favorites) != 1 || favorites[0].FavoritePath != favorite.FavoritePath {
+		t.Fatalf("重启后未恢复收藏: %+v", favorites)
+	}
+	if data, err := os.ReadFile(favorite.FavoritePath); err != nil || string(data) != "attachment" {
+		t.Fatalf("独立副本不可读: %q %v", data, err)
+	}
+	view, err := s.FavoriteData()
+	if err != nil || len(view.Files) != 1 {
+		t.Fatalf("收藏区未列出副本: %+v %v", view, err)
+	}
+	if n, err := s.CleanFavoriteData(view.Directory, view.Files); err != nil || n != 1 {
+		t.Fatalf("删除收藏副本: %d, %v", n, err)
+	}
+	if len(s.Favorites()) != 0 || s.Records()[0].Fav {
+		t.Fatal("删除副本后收藏状态未清除")
+	}
+	s.FlushFeed()
+}
+
 func TestServiceRecordsAndFeedOperations(t *testing.T) {
 	dir := t.TempDir()
 	cfg, err := config.Default()

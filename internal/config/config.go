@@ -7,34 +7,36 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
 // Config 是 copywhere 的持久化配置。
 // 注意：已无共享 token 字段——传输鉴权只认配对令牌（peers.json）。
 type Config struct {
-	NodeName      string `json:"node_name"`                       // 本节点显示名，默认主机名
-	DiscoveryPort int    `json:"discovery_port"`                  // UDP 发现端口
-	TransferPort  int    `json:"transfer_port"`                   // TCP 传输端口
-	MaxAutoCopyMB int64  `json:"max_auto_copy_mb"`                // 剪贴板自动同步的容量阈值（MB），0 表示不限制
-	ReceiveDir    string `json:"receive_dir"`                     // 接收文件保存目录
-	AutoPaste     bool   `json:"auto_paste"`                      // 收到文件后自动写入本机剪贴板
-	TextSync      bool   `json:"text_sync"`                       // 同步剪贴板文本
-	ShellMenu     *bool  `json:"shell_menu,omitempty"`            // 资源管理器右键菜单「用 copywhere 发送」（缺省开启）
-	AnnounceSec   int    `json:"announce_interval_sec"`           // 广播间隔（秒）
-	PeerTTLSec    int    `json:"peer_ttl_sec"`                    // 节点存活时长（秒）
-	KVMEnabled    *bool  `json:"kvm_enabled,omitempty"`           // 鼠标键盘跨屏开关（缺省开启）
-	KVMPort       int    `json:"kvm_port"`                        // KVM 监听端口
-	KVMLeft       string `json:"kvm_left"`                        // 左边缘邻居节点名（光标推向左边缘时控制它）
-	KVMRight      string `json:"kvm_right"`                       // 右边缘邻居节点名
-	KVMEntryMon   *int   `json:"kvm_entry_monitor,omitempty"`     // 被控入口显示器下标（缺省 -1=主显示器）
-	KVMMoveMs     int    `json:"kvm_move_interval_ms"`            // 主控移动合拍间隔（ms）；0=默认(8)，>0 自定义
-	KVMReflowMs   int    `json:"kvm_reflow_step_ms"`              // 被控重排注入节拍（ms）；0=默认(4)，-1=关闭直注，>0 自定义
-	KVMSpeedPct   int    `json:"kvm_speed_percent"`               // 本机作为主控的位移速度调节百分比（100=1.0x；<=0 视为 100）
-	KVMEdgeDZ     *int   `json:"kvm_edge_dead_zone,omitempty"`    // 边缘死区高度（逻辑像素，按屏缩放比换算）：缺省 48，0=关闭
-	KVMTouchpad   *bool  `json:"kvm_touchpad_gestures,omitempty"` // 实验性：触控板双指滚动跨屏识别（缺省关闭）
-	KVMTouchSpd   int    `json:"kvm_touchpad_speed"`              // 触控板滚动输出倍率百分比（100=基准；<=0 视为 100）
-	Path          string `json:"-"`                               // 配置文件实际路径（Load 时填充；信任库等派生文件放在同目录）
+	LayoutMu      sync.Mutex `json:"-"`                               // 序列化本机和对端对跨屏布局的修改
+	NodeName      string     `json:"node_name"`                       // 本节点显示名，默认主机名
+	DiscoveryPort int        `json:"discovery_port"`                  // UDP 发现端口
+	TransferPort  int        `json:"transfer_port"`                   // TCP 传输端口
+	MaxAutoCopyMB int64      `json:"max_auto_copy_mb"`                // 剪贴板自动同步的容量阈值（MB），0 表示不限制
+	ReceiveDir    string     `json:"receive_dir"`                     // 接收文件保存目录
+	AutoPaste     bool       `json:"auto_paste"`                      // 收到文件后自动写入本机剪贴板
+	TextSync      bool       `json:"text_sync"`                       // 同步剪贴板文本
+	ShellMenu     *bool      `json:"shell_menu,omitempty"`            // 资源管理器右键菜单「用 copywhere 发送」（缺省开启）
+	AnnounceSec   int        `json:"announce_interval_sec"`           // 广播间隔（秒）
+	PeerTTLSec    int        `json:"peer_ttl_sec"`                    // 节点存活时长（秒）
+	KVMEnabled    *bool      `json:"kvm_enabled,omitempty"`           // 鼠标键盘跨屏开关（缺省开启）
+	KVMPort       int        `json:"kvm_port"`                        // KVM 监听端口
+	KVMLeft       string     `json:"kvm_left"`                        // 左边缘邻居节点名（光标推向左边缘时控制它）
+	KVMRight      string     `json:"kvm_right"`                       // 右边缘邻居节点名
+	KVMEntryMon   *int       `json:"kvm_entry_monitor,omitempty"`     // 被控入口显示器下标（缺省 -1=主显示器）
+	KVMMoveMs     int        `json:"kvm_move_interval_ms"`            // 主控移动合拍间隔（ms）；0=默认(8)，>0 自定义
+	KVMReflowMs   int        `json:"kvm_reflow_step_ms"`              // 被控重排注入节拍（ms）；0=默认(4)，-1=关闭直注，>0 自定义
+	KVMSpeedPct   int        `json:"kvm_speed_percent"`               // 本机作为主控的位移速度调节百分比（100=1.0x；<=0 视为 100）
+	KVMEdgeDZ     *int       `json:"kvm_edge_dead_zone,omitempty"`    // 边缘死区高度（逻辑像素，按屏缩放比换算）：缺省 48，0=关闭
+	KVMTouchpad   *bool      `json:"kvm_touchpad_gestures,omitempty"` // 实验性：触控板双指滚动跨屏识别（缺省关闭）
+	KVMTouchSpd   int        `json:"kvm_touchpad_speed"`              // 触控板滚动输出倍率百分比（100=基准；<=0 视为 100）
+	Path          string     `json:"-"`                               // 配置文件实际路径（Load 时填充；信任库等派生文件放在同目录）
 }
 
 // KVMEntryMonitorIdx 返回被控入口显示器下标（未配置 → -1 = 主显示器）。

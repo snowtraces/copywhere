@@ -308,6 +308,8 @@ func (s *Service) StartBridge(ctx context.Context) {
 func (s *Service) State() State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.cfg.LayoutMu.Lock()
+	defer s.cfg.LayoutMu.Unlock()
 	peers := s.core.Peers()
 	return State{
 		NodeName:    s.cfg.NodeName,
@@ -334,9 +336,9 @@ func (s *Service) State() State {
 
 // Peers 返回在线节点视图（布局邻居带上 side）。
 func (s *Service) Peers() []Peer {
-	s.mu.Lock()
+	s.cfg.LayoutMu.Lock()
 	left, right := s.cfg.KVMLeft, s.cfg.KVMRight
-	s.mu.Unlock()
+	s.cfg.LayoutMu.Unlock()
 
 	peers := s.core.Peers()
 	out := make([]Peer, 0, len(peers))
@@ -460,6 +462,7 @@ func (s *Service) ClearFeed() error {
 func (s *Service) Favorites() []panel.FileView {
 	s.favMu.Lock()
 	defer s.favMu.Unlock()
+	s.migrateFavoriteFilesLocked()
 	out := make([]panel.FileView, len(s.favs))
 	copy(out, s.favs)
 	return out
@@ -469,7 +472,10 @@ func (s *Service) Favorites() []panel.FileView {
 func (s *Service) SaveFavorites(records []panel.FileView) error {
 	s.favMu.Lock()
 	defer s.favMu.Unlock()
+	return s.saveFavoritesLocked(records)
+}
 
+func (s *Service) saveFavoritesLocked(records []panel.FileView) error {
 	clean := make([]panel.FileView, 0, len(records))
 	favKeys := make(map[string]struct{}, len(records))
 	for _, r := range records {
@@ -477,6 +483,9 @@ func (s *Service) SaveFavorites(records []panel.FileView) error {
 		r.Fav = true
 		clean = append(clean, r)
 		favKeys[feedRecordKey(r)] = struct{}{}
+	}
+	if err := saveFavorites(s.favPath, clean); err != nil {
+		return err
 	}
 	s.favs = clean
 	s.favKeys = favKeys
@@ -490,7 +499,7 @@ func (s *Service) SaveFavorites(records []panel.FileView) error {
 	s.scheduleSaveFeedLocked()
 	s.feedMu.Unlock()
 
-	return saveFavorites(s.favPath, s.favs)
+	return nil
 }
 
 // Logs 返回缓存的运行日志。
@@ -510,6 +519,8 @@ func (s *Service) Paired() []PairedNode {
 func (s *Service) Settings() Settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.cfg.LayoutMu.Lock()
+	defer s.cfg.LayoutMu.Unlock()
 	return Settings{
 		NodeName:      s.cfg.NodeName,
 		ReceiveDir:    s.cfg.ReceiveDir,

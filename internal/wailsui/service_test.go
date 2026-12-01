@@ -411,6 +411,12 @@ func TestSetKVMNeighbor(t *testing.T) {
 	if cfg.KVMLeft != "LEFT-PC" {
 		t.Fatalf("KVMLeft = %q", cfg.KVMLeft)
 	}
+	if err := s.SetKVMNeighbor("right", "LEFT-PC"); err != nil {
+		t.Fatalf("切换到右邻: %v", err)
+	}
+	if st := s.State(); st.KVMLeft != "" || st.KVMRight != "LEFT-PC" {
+		t.Fatalf("节点只应占用右侧，实际左邻 %q，右邻 %q", st.KVMLeft, st.KVMRight)
+	}
 	if err := s.SetKVMNeighbor("up", "x"); err == nil {
 		t.Fatal("未知位置应报错")
 	}

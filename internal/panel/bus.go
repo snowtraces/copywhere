@@ -38,18 +38,19 @@ const (
 // FileView 是 record.File 的 JSON 视图。
 // 导出供其它前端（Wails 桌面窗口）复用同一份记录视图，避免两套字段定义漂移。
 type FileView struct {
-	ID     string `json:"id"`
-	Time   string `json:"time"`
-	Date   string `json:"date"` // 日期（2006-01-02），供前端做日期分组
-	In     bool   `json:"in"`
-	Peer   string `json:"peer"`
-	Name   string `json:"name"`
-	Size   int64  `json:"size"`
-	Status string `json:"status"`
-	Detail string `json:"detail"`
-	Path   string `json:"path"`          // 本机路径：接收=落盘路径，发送=源文件路径
-	Text   bool   `json:"text"`          // true=文本同步记录（name 为内容预览）
-	Fav    bool   `json:"fav,omitempty"` // true=已收藏
+	ID           string `json:"id"`
+	Time         string `json:"time"`
+	Date         string `json:"date"` // 日期（2006-01-02），供前端做日期分组
+	In           bool   `json:"in"`
+	Peer         string `json:"peer"`
+	Name         string `json:"name"`
+	Size         int64  `json:"size"`
+	Status       string `json:"status"`
+	Detail       string `json:"detail"`
+	Path         string `json:"path"`                   // 本机路径：接收=落盘路径，发送=源文件路径
+	Text         bool   `json:"text"`                   // true=文本同步记录（name 为内容预览）
+	Fav          bool   `json:"fav,omitempty"`          // true=已收藏
+	FavoritePath string `json:"favoritePath,omitempty"` // 收藏副本的本机路径
 }
 
 // EnsureRecordID 保证消息拥有独立唯一标识；若已有则直接返回，为空时基于属性派生确定性标识。

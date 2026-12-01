@@ -80,25 +80,29 @@ try {
 <div class="main-row">
   <aside class="dock" aria-label="设备坞">
     <div class="dock-scroll">
-      <div class="dock-cap"><span class="cap-idx">01</span>本机</div>
-      <div class="dev-card self">
-        <div class="head">
-          <div class="avatar" id="selfAvatar">?</div>
-          <div class="who">
-            <div class="nm"><span class="nm-txt" id="dockSelfName">—</span><span class="tag ok" id="dockSelfTag">本机</span></div>
-            <div class="sub" id="dockSelfIP">—</div>
+      <section class="dock-section" aria-labelledby="dockSelfHeading">
+        <h2 class="dock-cap" id="dockSelfHeading"><span class="cap-idx" aria-hidden="true">01</span>本机</h2>
+        <div class="dev-card self">
+          <div class="head">
+            <div class="avatar" id="selfAvatar" aria-hidden="true">?</div>
+            <div class="who">
+              <div class="nm"><span class="nm-txt" id="dockSelfName">—</span></div>
+              <div class="sub" id="dockSelfIP">—</div>
+            </div>
           </div>
+          <dl class="self-meta" id="dockSelfMeta"></dl>
         </div>
-        <div class="self-meta" id="dockSelfMeta"></div>
-      </div>
+      </section>
 
-      <div class="dock-cap"><span class="cap-idx">02</span>在线节点</div>
-      <div id="peerList" class="peer-list"></div>
-      <div class="dock-empty" id="peerEmpty" hidden>
-        <span class="empty-bracket">[ ]</span>
-        暂无在线节点<br>
-        对端运行 copywhere 后经 UDP 广播自动出现在这里
-      </div>
+      <section class="dock-section" aria-labelledby="dockPeersHeading">
+        <h2 class="dock-cap" id="dockPeersHeading"><span class="cap-idx" aria-hidden="true">02</span>在线节点</h2>
+        <div id="peerList" class="peer-list"></div>
+        <div class="dock-empty" id="peerEmpty" hidden>
+          <span class="empty-bracket" aria-hidden="true">[ ]</span>
+          暂无在线节点<br>
+          对端运行 copywhere 后经 UDP 广播自动出现在这里
+        </div>
+      </section>
     </div>
 
     <div class="dock-foot">
@@ -115,17 +119,17 @@ try {
       <div class="seg feed-filter" id="feedFilterSeg" role="tablist" aria-label="消息过滤">
         <button class="active" id="filterAll" role="tab" aria-selected="true" data-filter="all">全部</button>
         <button id="filterFav" role="tab" aria-selected="false" data-filter="fav">
-          <svg class="ic" viewBox="0 0 24 24" style="width:12px;height:12px;display:inline-block;vertical-align:-1px;margin-right:2px"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" fill="currentColor"/></svg>收藏
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" fill="currentColor"/></svg>收藏
           <span class="badge" id="favBadge" hidden>0</span>
         </button>
       </div>
       <div class="seg feed-actions" role="group" aria-label="同步工作台操作">
         <button id="btnClearFeed" title="清空本窗口显示与本地历史，保留收藏">清屏</button>
-        <button id="btnFeedData" aria-haspopup="dialog" title="查看本地接收目录的文件">数据</button>
+        <button id="btnFeedData" aria-haspopup="dialog" title="管理本地接收文件和收藏文件">数据</button>
       </div>
     </div>
 
-    <div class="timeline" id="timeline" aria-live="polite">
+    <div class="timeline" id="timeline" role="region" aria-label="传输消息" tabindex="0">
       <div class="feed-empty" id="feedEmpty">
         <div class="fe-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="M3 12h5l2-5 4 10 2-5h5"/></svg>
@@ -142,7 +146,12 @@ try {
         <p class="fe-title">暂无收藏消息</p>
         <p class="fe-hint">点击消息卡片上的星标即可收藏重要文本或文件；<br>收藏的消息在清空记录时会被安全保留。</p>
       </div>
+      <div class="feed-window" id="feedWindow" hidden>
+        <div id="feedBefore" aria-hidden="true"></div>
+        <div id="feedAfter" aria-hidden="true"></div>
+      </div>
     </div>
+    <span class="sr-only" id="feedAnnouncement" role="status"></span>
 
     <div class="xfer-strip" id="xferStrip" aria-live="polite"></div>
 
@@ -426,9 +435,20 @@ try {
 
 <div class="modal-backdrop" id="feedDataBackdrop" hidden>
   <section class="modal feed-data" role="dialog" aria-modal="true" aria-labelledby="feedDataTitle">
-    <h2 id="feedDataTitle">本地同步数据</h2>
-    <p class="modal-hint feed-data-dir" id="feedDataDir"></p>
-    <dl class="feed-summary" id="feedSummary"></dl>
+    <header class="feed-data-head">
+      <h2 id="feedDataTitle">本地数据管理</h2>
+      <button class="iconbtn" id="btnCloseFeedData" title="关闭" aria-label="关闭">
+        <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </header>
+    <div class="feed-data-overview">
+      <div class="seg" role="group" aria-label="数据区域">
+        <button type="button" data-data-area="receive" aria-pressed="true">接收目录</button>
+        <button type="button" data-data-area="favorite" aria-pressed="false">收藏区</button>
+      </div>
+      <dl class="feed-summary" id="feedSummary"></dl>
+      <p class="feed-data-dir" id="feedDataDir"></p>
+    </div>
     <div class="feed-data-controls">
       <label for="feedDataMinSize">文件大小</label>
       <select id="feedDataMinSize">
@@ -440,7 +460,8 @@ try {
         <option value="1024">≥ 1 GB</option>
       </select>
       <label class="feed-data-select-all"><input type="checkbox" id="feedDataSelectAll" disabled>全选当前结果</label>
-      <span id="feedDataMatches" role="status"></span>
+      <span class="grow"></span>
+      <button class="btn" id="btnRefreshFeedData">刷新</button>
     </div>
     <div class="feed-data-list" role="region" aria-label="本地文件明细" tabindex="0">
       <table aria-label="文件（最近修改在前）" id="feedDataTable" hidden>
@@ -449,10 +470,9 @@ try {
       </table>
       <p class="modal-text" id="feedDataStatus" role="status"></p>
     </div>
-    <div class="modal-acts">
-      <button class="btn" id="btnRefreshFeedData">刷新</button>
+    <div class="modal-acts feed-data-foot">
+      <span id="feedDataMatches" role="status"></span>
       <button class="btn danger" id="btnCleanFeedData" disabled>删除选中文件</button>
-      <button class="btn" id="btnCloseFeedData">关闭</button>
     </div>
   </section>
 </div>

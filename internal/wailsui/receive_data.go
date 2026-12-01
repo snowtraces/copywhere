@@ -6,8 +6,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
+
+	"copywhere/internal/panel"
 )
 
 type ReceiveDataFile struct {
@@ -26,10 +29,29 @@ func (s *Service) ReceiveData() (ReceiveDataView, error) {
 	s.mu.Lock()
 	dir := s.cfg.ReceiveDir
 	s.mu.Unlock()
-	view := ReceiveDataView{Directory: dir, Files: []ReceiveDataFile{}}
 	if dir == "" {
-		return view, errors.New("接收目录未配置")
+		return ReceiveDataView{}, errors.New("接收目录未配置")
 	}
+	if inDir(s.favoriteDir(), dir) {
+		return ReceiveDataView{Directory: dir}, nil
+	}
+	var excluded []string
+	for _, path := range []string{s.favoriteDir(), s.favPath} {
+		if relative, ok := dataRelativePath(dir, path); ok {
+			excluded = append(excluded, filepath.ToSlash(relative))
+		}
+	}
+	return listDataFiles(dir, excluded...)
+}
+
+func (s *Service) FavoriteData() (ReceiveDataView, error) {
+	s.favMu.Lock()
+	defer s.favMu.Unlock()
+	return listDataFiles(s.favoriteDir())
+}
+
+func listDataFiles(dir string, excluded ...string) (ReceiveDataView, error) {
+	view := ReceiveDataView{Directory: dir, Files: []ReceiveDataFile{}}
 	root, err := os.OpenRoot(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return view, nil
@@ -41,6 +63,12 @@ func (s *Service) ReceiveData() (ReceiveDataView, error) {
 	err = fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if slices.Contains(excluded, path) {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if !entry.Type().IsRegular() {
 			return nil
@@ -78,6 +106,11 @@ func (s *Service) CleanReceiveData(dir string, files []ReceiveDataFile) (int, er
 	removed := 0
 	var failures []error
 	for _, file := range files {
+		path := filepath.Join(dir, filepath.FromSlash(file.Path))
+		if rel, ok := dataRelativePath(s.favPath, path); inDir(s.favoriteDir(), path) || ok && rel == "." {
+			failures = append(failures, fmt.Errorf("%s: 请在收藏区管理此文件", file.Path))
+			continue
+		}
 		if err := removeReceiveFile(root, file); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", file.Path, err))
 		} else {
@@ -87,26 +120,115 @@ func (s *Service) CleanReceiveData(dir string, files []ReceiveDataFile) (int, er
 	return removed, errors.Join(failures...)
 }
 
+func inDir(dir, path string) bool {
+	_, ok := dataRelativePath(dir, path)
+	return ok
+}
+
+func dataRelativePath(dir, path string) (string, bool) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", false
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(absDir, absPath)
+	return rel, err == nil && filepath.IsLocal(rel)
+}
+
+func (s *Service) CleanFavoriteData(dir string, files []ReceiveDataFile) (int, error) {
+	s.favMu.Lock()
+	defer s.favMu.Unlock()
+	if dir != s.favoriteDir() {
+		return 0, errors.New("收藏目录已更改，请刷新后重试")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return 0, err
+	}
+	trash, err := os.MkdirTemp(dir, ".pending-delete-")
+	if err != nil {
+		return 0, err
+	}
+	defer os.Remove(trash)
+	moved := make(map[string]string)
+	var failures []error
+	for _, file := range files {
+		path, err := checkedDataPath(root, file)
+		staged := filepath.Join(filepath.Base(trash), fmt.Sprint(len(moved)))
+		if err == nil {
+			err = root.Rename(path, staged)
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", file.Path, err))
+			continue
+		}
+		moved[path] = staged
+	}
+	if len(moved) == 0 {
+		return 0, errors.Join(failures...)
+	}
+	next := make([]panel.FileView, 0, len(s.favs))
+	for _, r := range s.favs {
+		relative, err := filepath.Rel(abs, r.FavoritePath)
+		if err != nil || moved[relative] == "" {
+			next = append(next, r)
+		}
+	}
+	if err := s.saveFavoritesLocked(next); err != nil {
+		failures = append(failures, err)
+		for path, staged := range moved {
+			failures = append(failures, root.Rename(staged, path))
+		}
+		return 0, errors.Join(failures...)
+	}
+	removed := 0
+	for path, staged := range moved {
+		if err := root.Remove(staged); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", path, err))
+			continue
+		}
+		removed++
+		_ = root.Remove(filepath.Dir(path))
+	}
+	return removed, errors.Join(failures...)
+}
+
 func removeReceiveFile(root *os.Root, file ReceiveDataFile) error {
+	path, err := checkedDataPath(root, file)
+	if err != nil {
+		return err
+	}
+	return root.Remove(path)
+}
+
+func checkedDataPath(root *os.Root, file ReceiveDataFile) (string, error) {
 	path, err := filepath.Localize(file.Path)
 	if err != nil || path == "." {
-		return errors.New("无效的文件路径")
+		return "", errors.New("无效的文件路径")
 	}
 	for parent := filepath.Dir(path); parent != "."; parent = filepath.Dir(parent) {
 		info, err := root.Lstat(parent)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if !info.IsDir() {
-			return errors.New("不允许通过链接清理文件")
+			return "", errors.New("不允许通过链接清理文件")
 		}
 	}
 	info, err := root.Lstat(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !info.Mode().IsRegular() || info.Size() != file.Size || !info.ModTime().Equal(file.ModifiedAt) {
-		return errors.New("文件已变化，请刷新后重试")
+		return "", errors.New("文件已变化，请刷新后重试")
 	}
-	return root.Remove(path)
+	return path, nil
 }

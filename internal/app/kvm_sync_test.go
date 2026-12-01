@@ -40,6 +40,15 @@ func TestOnKVMSyncSetAndClear(t *testing.T) {
 	if a.cfg.KVMRight != "B" {
 		t.Fatalf("右邻应为 B，实际 %q", a.cfg.KVMRight)
 	}
+	if err := a.onKVMSync(transport.KVMSync{PeerID: "p1", PeerName: "B", Side: "left"}); err != nil {
+		t.Fatalf("切换到左邻失败: %v", err)
+	}
+	if a.cfg.KVMLeft != "B" || a.cfg.KVMRight != "" {
+		t.Fatalf("B 只应出现在左侧: 左邻=%q 右邻=%q", a.cfg.KVMLeft, a.cfg.KVMRight)
+	}
+	if err := a.onKVMSync(transport.KVMSync{PeerID: "p1", PeerName: "B", Side: "right"}); err != nil {
+		t.Fatalf("切换回右邻失败: %v", err)
+	}
 
 	// 取消：对端告知"把我从你的右邻移除"
 	if err := a.onKVMSync(transport.KVMSync{PeerID: "p1", PeerName: "B", Side: "right", Clear: true}); err != nil {
@@ -153,6 +162,14 @@ func TestSyncKVMFromPushesClearToOldNeighbor(t *testing.T) {
 			t.Fatalf("左邻未变不应推送取消消息，实际 %+v", kv)
 		}
 	case <-time.After(300 * time.Millisecond):
+	}
+
+	// 同一节点换边时，旧版本对端必须按顺序收到旧侧的 Clear 和新侧的设置。
+	a.cfg.KVMLeft, a.cfg.KVMRight = "", "C"
+	a.SyncKVMFrom("C", "")
+	msgs = collect(2, 3*time.Second)
+	if !msgs[0].Clear || msgs[0].Side != "right" || msgs[1].Clear || msgs[1].Side != "left" {
+		t.Fatalf("换边应先取消原侧，再设置新侧，实际 %+v", msgs)
 	}
 }
 

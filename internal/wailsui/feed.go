@@ -150,8 +150,20 @@ func saveFavorites(path string, list []panel.FileView) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("创建消息收藏目录失败: %w", err)
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".favorites-*.json")
+	if err != nil {
 		return fmt.Errorf("写入消息收藏失败: %w", err)
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("关闭消息收藏文件失败: %w", err)
+	}
+	if writeErr != nil {
+		return fmt.Errorf("写入消息收藏失败: %w", writeErr)
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return fmt.Errorf("替换消息收藏文件失败: %w", err)
 	}
 	return nil
 }
