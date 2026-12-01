@@ -194,8 +194,8 @@ func ApplyConfig(core Core, cfg *config.Config, cfgPath string, in map[string]an
 	log.Printf("配置已更新并保存")
 
 	if nodeNameChanged {
-		// 广播名每次公告时取当前值：下一次广播（约 announce_interval 秒）即生效
-		log.Printf("节点名已更新为 %q，将在下一次广播生效", cfg.NodeName)
+		// 节点名每次发包时取当前值：下一轮窗口广播或已配对保活包即带新名字
+		log.Printf("节点名已更新为 %q，将在下一次发现/保活发包时生效", cfg.NodeName)
 	}
 	if kvmEnableChanged {
 		// 跨屏开关即时生效：热启动/停用 KVM 服务与监听，无需重启

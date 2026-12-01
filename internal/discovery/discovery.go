@@ -1,7 +1,11 @@
-// Package discovery 实现基于 UDP 广播的局域网节点自动发现。
+// Package discovery 实现基于 UDP 的局域网节点发现，交互方式对齐蓝牙：
 //
-// 每个节点周期性向本机所有网段的定向广播地址（以及 127.0.0.1，便于同机联调）
-// 发送公告；同时监听本机发现端口，维护一张带 TTL 的在线节点表。
+//   - 平时**不广播**：只有用户点了「可被发现」的节点才在窗口期（默认 30s）内
+//     周期性广播公告，窗口结束立即安静下来；
+//   - 主动方点「搜索节点」后向全网发出询问（probe），只有处于可被发现窗口的
+//     节点才单播应答（reply）——没开窗口的节点一声不响，不会互相打扰；
+//   - **已配对的节点不需要发现**：彼此记得对方的地址（peers.json），靠低频
+//     单播保活（ping/reply）维持在线状态，等价于蓝牙的"已配对设备直接重连"。
 //
 // 节点身份用稳定指纹（Windows MachineGuid 派生，见 app.nodeFingerprint）标识：
 // 同一台机器无论从几个网卡/几个网络广播、重启多少次，指纹都不变，
@@ -13,19 +17,14 @@
 package discovery
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
-	"fmt"
 	"log"
 	"net"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-
-	"copywhere/internal/diag"
 )
 
 const announceMagic = "copywhere-a1"
@@ -33,6 +32,10 @@ const announceMagic = "copywhere-a1"
 // staleIPAfter 是节点地址自最近一次公告起的最长保留时间，
 // 超过后从候选地址中剔除（防止一直往已经不通的地址上撞）。
 const staleIPAfter = 5 * time.Minute
+
+// maxPeers 是节点表上限。正常局域网远达不到；留这个上限是为了挡住
+// "伪造大量假 ID 的发现报文"把表撑爆（每次快照都要全表排序）。
+const maxPeers = 200
 
 // Peer 是一个已发现节点的快照。
 type Peer struct {
@@ -71,13 +74,14 @@ func (p Peer) Supports(capName string) bool {
 
 // peerEntry 汇合同一节点的全部来源地址。
 type peerEntry struct {
-	name     string
-	tcpPort  int
-	ips      map[string]time.Time
-	lastSeen time.Time
-	online   bool
-	session  string   // 对端进程会话（每次启动随机），变化即对端重启
-	caps     []string // 对端公告的能力；旧版本为空
+	name      string
+	tcpPort   int
+	ips       map[string]time.Time
+	lastSeen  time.Time
+	holdUntil time.Time // 主动发现（搜索/被搜索/应答）带来的额外保留期
+	online    bool
+	session   string   // 对端进程会话（每次启动随机），变化即对端重启
+	caps      []string // 对端公告的能力；旧版本为空
 }
 
 // Store 是线程安全的节点表。
@@ -87,6 +91,7 @@ type Store struct {
 	peers     map[string]*peerEntry
 	localNets []*net.IPNet
 	restartCb func(id, name string) // 节点重启（会话变化）回调
+	capLogAt  time.Time             // 节点表满提示的节流时刻
 }
 
 // NewStore 创建节点表；selfID（本机指纹）用于过滤自己的公告。
@@ -117,6 +122,17 @@ func (s *Store) Upsert(id, name, ip string, port int, session string) {
 // UpsertCaps 与 Upsert 相同，额外记录对端公告的能力列表（caps）。
 // caps 为 nil 表示来源不认识该字段（旧版本公告），保留已有记录不清空。
 func (s *Store) UpsertCaps(id, name, ip string, port int, session string, caps []string) {
+	s.upsert(id, name, ip, port, session, caps, 0)
+}
+
+// UpsertFound 记录一次**主动发现**得到的节点（搜索应答、询问、窗口期公告）：
+// 与 UpsertCaps 的区别是额外延长 hold 的保留期——对方窗口一关就不再发包，
+// 但用户还需要时间在设备坞里点「配对」，不能 12 秒后就从列表里消失。
+func (s *Store) UpsertFound(id, name, ip string, port int, session string, caps []string, hold time.Duration) {
+	s.upsert(id, name, ip, port, session, caps, hold)
+}
+
+func (s *Store) upsert(id, name, ip string, port int, session string, caps []string, hold time.Duration) {
 	if id == "" || id == s.self {
 		return
 	}
@@ -124,6 +140,12 @@ func (s *Store) UpsertCaps(id, name, ip string, port int, session string, caps [
 	s.mu.Lock()
 	e := s.peers[id]
 	if e == nil {
+		// 上限用来挡住伪造 ID 的报文把节点表撑爆（见 maxPeers）。
+		if len(s.peers) >= maxPeers {
+			s.mu.Unlock()
+			s.logTooMany()
+			return
+		}
 		e = &peerEntry{ips: make(map[string]time.Time), online: true}
 		s.peers[id] = e
 		log.Printf("发现新节点 %q（%s:%d，指纹 %s…）", name, ip, port, shortID(id))
@@ -156,12 +178,43 @@ func (s *Store) UpsertCaps(id, name, ip string, port int, session string, caps [
 	if caps != nil {
 		e.caps = caps
 	}
-	e.tcpPort = port
+	// 端口 0 表示来源不知道（例如配对请求只带 IP）：不要覆盖已知端口。
+	if port > 0 {
+		e.tcpPort = port
+	}
 	e.lastSeen = now
+	if hold > 0 {
+		if until := now.Add(hold); until.After(e.holdUntil) {
+			e.holdUntil = until
+		}
+	}
 	if ip != "" {
 		e.ips[ip] = now
 	}
 	s.mu.Unlock()
+}
+
+// ClearHold 取消"主动发现"带来的额外保留期。节点刚转为已配对时调用：
+// 之后严格按 TTL 判定在线/离线，掉线要能被及时判出来，不能因为一次搜索
+// 就把它当成 2 分钟"还在线"的投递目标。
+func (s *Store) ClearHold(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.peers[id]; e != nil {
+		e.holdUntil = time.Time{}
+	}
+}
+
+// logTooMany 在节点表达到上限时节流提示：伪造报文刷表时日志也不能跟着爆。
+func (s *Store) logTooMany() {
+	s.mu.Lock()
+	if time.Since(s.capLogAt) < 30*time.Second {
+		s.mu.Unlock()
+		return
+	}
+	s.capLogAt = time.Now()
+	s.mu.Unlock()
+	log.Printf("节点表已达上限 %d，忽略新的发现来源（若同网段有异常设备在刷包，可忽略本条）", maxPeers)
 }
 
 // isPreferredLAN 是否为真实局域网网段（192.168.*），恒优先于虚拟/中继网段（如 ZeroTier 的 10.*）。
@@ -172,15 +225,18 @@ func isPreferredLAN(ip string) bool {
 // Alive 返回 TTL 内仍然在线的节点，按名称排序。
 // 每个节点的全部地址都保留：同网段直连地址按最近活跃排前，其余地址随后；
 // 超过 staleIPAfter 无公告的地址会被剔除并记录日志。
+//
+// 主动发现（UpsertFound）过的节点在 holdUntil 之前也视为在线——对端窗口关闭后
+// 不再发包，但用户还要有时间在设备坞里点「配对」。
 func (s *Store) Alive(ttl time.Duration) []Peer {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
 	var out []Peer
 	for id, e := range s.peers {
-		fresh := now.Sub(e.lastSeen) <= ttl
+		fresh := now.Sub(e.lastSeen) <= ttl || now.Before(e.holdUntil)
 		if e.online && !fresh {
-			log.Printf("节点 %q 已离线（超过 %s 未收到公告）", e.name, ttl.Round(time.Second))
+			log.Printf("节点 %q 已离线（超过 %s 未收到公告/保活消息）", e.name, ttl.Round(time.Second))
 		}
 		if fresh && !e.online {
 			log.Printf("节点 %q 重新上线（%s:%d）", e.name, e.Primary(), e.tcpPort)
@@ -282,103 +338,23 @@ func (e *peerEntry) Primary() string {
 	return best
 }
 
+// 报文类型。旧版本（v0.6.x 及更早）的公告没有 kind 字段，解析后为空串，
+// 按"公告"处理即可——它们仍在无差别广播，本机照样能看见（只收不发）。
+const (
+	KindAnnounce = "announce" // 可被发现窗口内的广播公告
+	KindProbe    = "probe"    // 搜索方发出的询问（广播）
+	KindReply    = "reply"    // 可被发现方对询问/保活的单播应答
+	KindPing     = "ping"     // 已配对节点之间的单播保活
+)
+
 type announceMsg struct {
 	Magic   string   `json:"magic"`
+	Kind    string   `json:"kind,omitempty"` // 空 = 旧版本公告（等价于 announce）
 	ID      string   `json:"id"`
 	Name    string   `json:"name"`
 	TCPPort int      `json:"tcp_port"`
 	Session string   `json:"session"`        // 进程会话，重启即变化
 	Caps    []string `json:"caps,omitempty"` // 本机能力，旧版本忽略该字段
-}
-
-// Run 启动发现服务：广播本机公告并接收其他节点的公告，直到 ctx 结束。
-// name 为固定节点名；需要节点名热更新（面板改名即时生效）请用 RunDynamic。
-// caps 为本机公告的能力列表（可为 nil，见 Cap* 常量）。
-func Run(ctx context.Context, udpPort, tcpPort int, interval time.Duration, name, selfID string, store *Store, caps ...string) error {
-	return RunDynamic(ctx, udpPort, tcpPort, interval, func() string { return name }, selfID, store, caps...)
-}
-
-// RunDynamic 与 Run 相同，但每次广播时通过 nameFn 取当前节点名：
-// 面板改名后下一次广播即用新名字，无需重启。
-func RunDynamic(ctx context.Context, udpPort, tcpPort int, interval time.Duration,
-	nameFn func() string, selfID string, store *Store, caps ...string) error {
-	if nameFn == nil {
-		nameFn = func() string { return "" }
-	}
-	if interval <= 0 {
-		interval = 2 * time.Second
-	}
-	session, err := randSession()
-	if err != nil {
-		return fmt.Errorf("生成会话标识失败: %w", err)
-	}
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: udpPort})
-	if err != nil {
-		return fmt.Errorf("监听发现端口 %d/udp 失败: %w", udpPort, err)
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
-
-	marshal := func() []byte {
-		msg, _ := json.Marshal(announceMsg{
-			Magic: announceMagic, ID: selfID, Name: nameFn(), TCPPort: tcpPort,
-			Session: session, Caps: caps,
-		})
-		return msg
-	}
-	sendAnnounce := func() {
-		msg := marshal()
-		dsts := broadcastAddrs(udpPort)
-		dsts = append(dsts, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: udpPort})
-		for _, d := range dsts {
-			c, err := net.DialUDP("udp4", nil, d)
-			if err != nil {
-				continue
-			}
-			c.Write(msg)
-			c.Close()
-		}
-	}
-
-	go func() {
-		sendAnnounce()
-		diag.Mark("announce")
-		diag.Incr("discovery.announces")
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				sendAnnounce()
-				diag.Mark("announce")
-				diag.Incr("discovery.announces")
-			}
-		}
-	}()
-
-	buf := make([]byte, 4096)
-	for {
-		n, remote, err := conn.ReadFromUDP(buf)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		var m announceMsg
-		if json.Unmarshal(buf[:n], &m) != nil || m.Magic != announceMagic {
-			log.Printf("忽略来自 %s 的非法公告包", remote)
-			continue
-		}
-		diag.Incr("discovery.packets_in")
-		if m.ID == selfID {
-			continue
-		}
-		store.UpsertCaps(m.ID, m.Name, remote.IP.String(), m.TCPPort, m.Session, m.Caps)
-	}
 }
 
 // randSession 生成随机会话标识。

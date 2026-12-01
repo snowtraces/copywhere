@@ -159,6 +159,9 @@ const app = {
   miniFeedSig: null,
   miniStick: true, // 简约时间线是否跟随到底部（用户向上翻看时置 false）
   dockDragged: false, // 本次按住吸边图标是否已拖动过（拖动松手后不应再展开面板）
+  // 蓝牙式发现窗口：可被发现 / 搜索节点。时间用 Go 端给的时间戳本地倒计时。
+  disc: { discoverable: false, discoverUntil: "", scanning: false, scanUntil: "", found: 0, window: 30, paired: 0 },
+  miniDiscOpen: false, // 简约面板的发现入口是否展开
 };
 
 // ---------------------------------------------------------------- 启动
@@ -901,9 +904,11 @@ function applyState(st) {
   $("statusRight").title = st.configPath || "";
   $("kvmToggle").checked = !!st.kvmEnabled;
 
+  app.disc = readDisc(st);
   renderSub();
   renderLayout();
   syncMini();
+  renderDiscovery();
 }
 
 function renderSub() {
@@ -920,7 +925,7 @@ function renderSub() {
   if (hint) {
     hint.textContent = app.peers.length
       ? `在线 ${app.peers.length} 个节点 · 拖入或复制后 Ctrl+V 即投送`
-      : "暂无在线节点，拖入文件会提示原因";
+      : "暂无在线节点：点「搜索节点」找已开启可被发现的设备，或让对方先点「可被发现」";
   }
 }
 
@@ -1042,6 +1047,189 @@ async function setNeighbor(side, name) {
     toast("更新布局失败: " + errText(e), true);
   } finally {
     app.neighborBusy = false;
+  }
+}
+
+// ---------------------------------------------------------------- 设备发现（蓝牙式）
+//
+// 交互对齐蓝牙：平时谁都不广播；被连接方点「可被发现」开一个 30 秒窗口，
+// 主动方点「搜索节点」在窗口期内发出询问并收集应答，之后点「配对」完成配对。
+// 配对成功后双方记住彼此地址，改为低频单播保活——不再需要发现窗口。
+// 倒计时全部由 Go 端给的时间戳在本地按帧计算，窗口结束会自己归零。
+
+const DISC_TICK_MS = 500;
+// 动作响应（SetDiscoverable/StartScan）与 2 秒一次的状态快照在管道上可能乱序：
+// 动作后一小段时间内以动作返回的视图为准，避免快照把刚打开的窗口"改回去"
+// （会造成按钮闪烁，甚至误报一次「搜索结束」）。
+const DISC_ACTION_GUARD_MS = 2500;
+let discTimer = 0;
+let discActionAt = 0;
+let wasScanning = false; // 用于在搜索结束时提示一次结果
+
+function readDisc(v) {
+  return {
+    discoverable: !!v.discoverable,
+    discoverUntil: v.discoverUntil || "",
+    scanning: !!(v.scanning ?? v.scanActive),
+    scanUntil: v.scanUntil || "",
+    found: Number(v.found ?? v.scanFound ?? 0),
+    window: Number(v.window ?? v.discoveryWindow ?? 30),
+    paired: Number(v.pairedTargets ?? 0),
+  };
+}
+
+function remainingSec(until) {
+  if (!until) return 0;
+  const t = Date.parse(until);
+  if (Number.isNaN(t)) return 0;
+  return Math.max(0, Math.ceil((t - Date.now()) / 1000));
+}
+
+// applyDisc 应用动作返回的权威视图（会压制紧随其后的旧快照）。
+function applyDisc(v) {
+  discActionAt = Date.now();
+  app.disc = readDisc(v || {});
+  renderDiscovery();
+}
+
+// applyDiscFromState 在快照送达时同步发现状态；动作刚返回时不覆盖。
+function applyDiscFromState(st) {
+  if (Date.now() - discActionAt < DISC_ACTION_GUARD_MS) return;
+  app.disc = readDisc(st || {});
+}
+
+async function toggleDiscoverable() {
+  const on = !(app.disc.discoverable && remainingSec(app.disc.discoverUntil) > 0);
+  try {
+    const st = await call("SetDiscoverable", on);
+    applyDisc(st);
+    if (on) {
+      toast(`已开启可被发现（${app.disc.window} 秒）：请让对方点「搜索节点」`);
+    }
+  } catch (e) {
+    toast("切换「可被发现」失败: " + errText(e), true);
+  }
+}
+
+async function startScan() {
+  if (app.disc.scanning && remainingSec(app.disc.scanUntil) > 0) return;
+  try {
+    const st = await call("StartScan");
+    applyDisc(st);
+    toast(`开始搜索（${app.disc.window} 秒）：请让对方点「可被发现」`);
+  } catch (e) {
+    toast("搜索节点失败: " + errText(e), true);
+  }
+}
+
+// renderDiscovery 同时刷新标准界面设备坞与简约面板的发现入口。
+function renderDiscovery() {
+  const d = app.disc || {};
+  const dvSec = remainingSec(d.discoverUntil);
+  const scSec = remainingSec(d.scanUntil);
+  const discoverable = d.discoverable && dvSec > 0;
+  const scanning = d.scanning && scSec > 0;
+
+  const bd = $("btnDiscoverable");
+  if (bd) {
+    bd.classList.toggle("on", discoverable);
+    bd.textContent = discoverable ? `可被发现 ${dvSec}s` : "可被发现";
+    bd.setAttribute("aria-pressed", discoverable ? "true" : "false");
+    bd.title = discoverable
+      ? "正在广播：请让对方点「搜索节点」（再点一次即关闭）"
+      : `让附近的 copywhere 在 ${d.window || 30} 秒内搜索到本机`;
+  }
+
+  const bs = $("btnScan");
+  if (bs) {
+    bs.classList.toggle("on", scanning);
+    bs.disabled = scanning;
+    bs.textContent = scanning ? `搜索中 ${scSec}s` : "搜索节点";
+    bs.title = scanning
+      ? "正在询问附近的设备：只有开启「可被发现」的节点会应答"
+      : `搜索 ${d.window || 30} 秒内点过「可被发现」的设备`;
+  }
+
+  // 提示条：只给当前最有用的一条信息，避免窄面板里堆字
+  const hint = $("discHint");
+  if (hint) {
+    const unpaired = (app.peers || []).filter((p) => !p.paired).length;
+    let html = "";
+    if (discoverable && scanning) {
+      html = `可被发现 · 搜索中：已发现 <b>${d.found}</b> 个设备`;
+    } else if (discoverable) {
+      html = `可被发现中（剩 <b>${dvSec}s</b>）：请让对方点「搜索节点」`;
+    } else if (scanning) {
+      html = `搜索中（剩 <b>${scSec}s</b>）：请让对方点「可被发现」，已发现 <b>${d.found}</b> 个`;
+    } else if (unpaired > 0) {
+      // 用"当前在线的未配对节点"而不是上次搜索的历史数量：配对完成/对方离线后
+      // 这条提示会自动消失，不会长期挂着"可点配对"。
+      html = `有 <b>${unpaired}</b> 个未配对节点，点卡片上的「配对」完成配对`;
+    } else if (d.paired > 0) {
+      html = `<b>${d.paired}</b> 台已配对设备自动保持连接（无需广播）`;
+    }
+    hint.hidden = !html;
+    hint.innerHTML = html;
+    hint.classList.toggle("scan", scanning);
+  }
+
+  // 简约面板
+  const discBtn = $("btnMiniDiscover");
+  if (discBtn) discBtn.classList.toggle("on", app.miniDiscOpen || discoverable || scanning);
+  const miniRow = $("miniDisc");
+  if (miniRow) {
+    miniRow.hidden = !(app.miniDiscOpen || discoverable || scanning);
+    const md = $("btnMiniDiscoverable");
+    if (md) {
+      md.classList.toggle("on", discoverable);
+      md.textContent = discoverable ? `可被发现 ${dvSec}s` : "可被发现";
+    }
+    const ms = $("btnMiniScan");
+    if (ms) {
+      ms.classList.toggle("accent", !scanning);
+      ms.disabled = scanning;
+      ms.textContent = scanning ? `搜索中 ${scSec}s` : "搜索节点";
+    }
+    const mt = $("miniDiscTxt");
+    if (mt) {
+      mt.textContent = scanning
+        ? `已发现 ${d.found} 个`
+        : discoverable
+          ? `剩 ${dvSec}s，让对方搜索`
+          : d.found > 0
+            ? `上次 ${d.found} 个`
+            : "";
+    }
+  }
+
+  // 搜索结束提示一次（扫描中→停止的跃迁）
+  if (wasScanning && !scanning) {
+    if (d.found > 0) toast(`搜索结束：发现 ${d.found} 个节点`);
+    else toast("搜索结束：没有发现设备，请让对方先点「可被发现」", true);
+  }
+  wasScanning = scanning;
+
+  syncDiscTicker(discoverable || scanning);
+}
+
+// syncDiscTicker 只在窗口期跑 500ms 定时器：倒计时不需要等 2 秒一次的节点表快照。
+function syncDiscTicker(active) {
+  if (active && !discTimer) {
+    discTimer = setInterval(() => {
+      const d = app.disc || {};
+      if (remainingSec(d.discoverUntil) <= 0 && remainingSec(d.scanUntil) <= 0) {
+        // 两个窗口都归零：先渲染一次（会停掉定时器），再拉一次权威快照
+        renderDiscovery();
+        call("State")
+          .then((st) => st && applyState(st))
+          .catch(() => { });
+        return;
+      }
+      renderDiscovery();
+    }, DISC_TICK_MS);
+  } else if (!active && discTimer) {
+    clearInterval(discTimer);
+    discTimer = 0;
   }
 }
 
@@ -1593,7 +1781,7 @@ function renderLayoutPeers() {
   if (!app.peers.length) {
     const s = document.createElement("span");
     s.className = "hint";
-    s.textContent = "暂无在线节点，对端运行 copywhere 后会自动出现。";
+    s.textContent = "暂无在线节点：一方点「可被发现」、另一方点「搜索节点」，配对后即可在此选择。";
     box.appendChild(s);
     return;
   }
@@ -1998,7 +2186,9 @@ function toast(message, isErr) {
   box.className = "toast" + (isErr ? " err" : "");
   box.textContent = message;
   $("toastWrap").appendChild(box);
-  setTimeout(() => box.remove(), isErr ? 6000 : 3500);
+  // 长文案（配对步骤说明等）多留一点阅读时间
+  const ms = isErr ? 6000 : message.length > 60 ? 6000 : 3500;
+  setTimeout(() => box.remove(), ms);
 }
 
 function updateFeedDataSelection() {
@@ -2234,6 +2424,16 @@ function bindStaticUI() {
   });
   miniInput.addEventListener("paste", handleComposerPaste);
 
+  // ---------- 设备发现（蓝牙式：可被发现 / 搜索节点） ----------
+  $("btnDiscoverable").onclick = toggleDiscoverable;
+  $("btnScan").onclick = startScan;
+  $("btnMiniDiscover").onclick = () => {
+    app.miniDiscOpen = !app.miniDiscOpen;
+    renderDiscovery();
+  };
+  $("btnMiniDiscoverable").onclick = toggleDiscoverable;
+  $("btnMiniScan").onclick = startScan;
+
   $("btnOpenDir").onclick = async () => {
     try {
       await call("OpenReceiveDir");
@@ -2296,7 +2496,7 @@ function bindStaticUI() {
   };
 
   $("btnCopyPairHint").onclick = () =>
-    toast("在另一台机器上打开 copywhere（同一网段），它会出现在设备坞；点「配对」并在对端确认即可。");
+    toast("配对是蓝牙式的：1) 让对方点「可被发现」（30 秒）；2) 你在设备坞点「搜索节点」；3) 找到后点「配对」，对方窗口确认即可。配对完成后双方自动保持连接，不必再开窗口。");
 
   $("btnPairAccept").onclick = () => respondPair(true);
   $("btnPairDecline").onclick = () => respondPair(false);

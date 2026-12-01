@@ -26,6 +26,7 @@ import (
 	appcore "copywhere/internal/app"
 	"copywhere/internal/clip"
 	"copywhere/internal/config"
+	"copywhere/internal/discovery"
 	"copywhere/internal/panel"
 )
 
@@ -54,6 +55,28 @@ type State struct {
 	WatchMode   string `json:"watchMode"`
 	ConfigPath  string `json:"configPath"`
 	StartedAt   string `json:"startedAt"`
+
+	// 设备发现窗口（蓝牙式）：可被发现 / 搜索节点 / 已配对保活。
+	Discoverable    bool   `json:"discoverable"`
+	DiscoverUntil   string `json:"discoverUntil"` // RFC3339，未开启时为空
+	ScanActive      bool   `json:"scanActive"`
+	ScanUntil       string `json:"scanUntil"`       // RFC3339，未搜索时为空
+	ScanFound       int    `json:"scanFound"`       // 本次搜索发现的节点数
+	DiscoveryWindow int    `json:"discoveryWindow"` // 窗口时长（秒），前端文案用
+	PairedTargets   int    `json:"pairedTargets"`   // 参与单播保活的已配对节点数
+}
+
+// DiscoveryView 是「可被发现 / 搜索节点」窗口状态的前端视图。
+// 时间用 RFC3339 时间戳而不是剩余秒数：前端按它本地每秒倒计时，
+// 不必等 2 秒一次的节点表快照，窗口结束也能自己归零。
+type DiscoveryView struct {
+	Discoverable  bool   `json:"discoverable"`
+	DiscoverUntil string `json:"discoverUntil"`
+	Scanning      bool   `json:"scanning"`
+	ScanUntil     string `json:"scanUntil"`
+	Found         int    `json:"found"`
+	Window        int    `json:"window"`
+	PairedTargets int    `json:"pairedTargets"`
 }
 
 // Peer 是在线节点视图（附本机布局位置与配对状态）。
@@ -113,6 +136,10 @@ type Core interface {
 	panel.Core
 	// CopyText 写回本机剪贴板并标记为本机写入（避免二次广播）。
 	CopyText(text string) error
+	// 设备发现：蓝牙式的窗口期广播 / 搜索，以及已配对节点的单播保活状态。
+	SetDiscoverable(on bool) (discovery.Status, error)
+	ScanNow() (discovery.Status, error)
+	DiscoveryStatus() discovery.Status
 }
 
 // uiControl 是桌面窗口的外观控制能力（生产环境由 windowController 实现）。
@@ -311,6 +338,7 @@ func (s *Service) State() State {
 	s.cfg.LayoutMu.Lock()
 	defer s.cfg.LayoutMu.Unlock()
 	peers := s.core.Peers()
+	disc := s.core.DiscoveryStatus()
 	return State{
 		NodeName:    s.cfg.NodeName,
 		SelfIP:      s.core.SelfIP(),
@@ -331,6 +359,14 @@ func (s *Service) State() State {
 		WatchMode:   s.core.WatchMode(),
 		ConfigPath:  s.cfgPath,
 		StartedAt:   s.started.Format(time.RFC3339),
+
+		Discoverable:    disc.Discoverable,
+		DiscoverUntil:   formatUntil(disc.DiscoverUntil),
+		ScanActive:      disc.Scanning,
+		ScanUntil:       formatUntil(disc.ScanUntil),
+		ScanFound:       disc.Found,
+		DiscoveryWindow: int(disc.Window / time.Second),
+		PairedTargets:   disc.PairedTargets,
 	}
 }
 
@@ -777,6 +813,49 @@ func (s *Service) SetKVMNeighbor(side, name string) error {
 		return fmt.Errorf("未知的布局位置: %q", side)
 	}
 	return s.SaveSettings(map[string]any{key: strings.TrimSpace(name)})
+}
+
+// SetDiscoverable 打开/关闭「可被发现」窗口（默认 30s）。
+// 窗口内本机才广播自身并应答搜索——这是"被连接方"的操作。
+func (s *Service) SetDiscoverable(on bool) (DiscoveryView, error) {
+	st, err := s.core.SetDiscoverable(on)
+	if err != nil {
+		return discoveryView(st), err
+	}
+	s.EmitSnapshot()
+	return discoveryView(st), nil
+}
+
+// StartScan 发起「搜索节点」（默认 30s 窗口）：只有开启过「可被发现」的节点会应答，
+// 发现的节点进入设备坞，点「配对」即可完成后续配对。
+func (s *Service) StartScan() (DiscoveryView, error) {
+	st, err := s.core.ScanNow()
+	if err != nil {
+		return discoveryView(st), err
+	}
+	s.EmitSnapshot()
+	return discoveryView(st), nil
+}
+
+// discoveryView 把发现层状态转成前端视图（时间戳供本地倒计时）。
+func discoveryView(st discovery.Status) DiscoveryView {
+	return DiscoveryView{
+		Discoverable:  st.Discoverable,
+		DiscoverUntil: formatUntil(st.DiscoverUntil),
+		Scanning:      st.Scanning,
+		ScanUntil:     formatUntil(st.ScanUntil),
+		Found:         st.Found,
+		Window:        int(st.Window / time.Second),
+		PairedTargets: st.PairedTargets,
+	}
+}
+
+// formatUntil 把窗口结束时刻格式化为 RFC3339（零值 → 空串，前端据此隐藏倒计时）。
+func formatUntil(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format(time.RFC3339)
 }
 
 // Pair 主动向指定节点发起配对（同步等待对端裁决）。

@@ -96,18 +96,24 @@ try {
 
       <section class="dock-section" aria-labelledby="dockPeersHeading">
         <h2 class="dock-cap" id="dockPeersHeading"><span class="cap-idx" aria-hidden="true">02</span>在线节点</h2>
+        <!-- 蓝牙式发现：被连接方点「可被发现」开 30s 广播窗口，主动方点「搜索节点」 -->
+        <div class="disc-bar">
+          <button class="chipbtn" id="btnDiscoverable" title="让附近的 copywhere 在窗口期内搜索到本机（默认 30 秒）">可被发现</button>
+          <button class="chipbtn accent" id="btnScan" title="搜索窗口期内点过「可被发现」的设备">搜索节点</button>
+        </div>
+        <div class="disc-hint" id="discHint" hidden></div>
         <div id="peerList" class="peer-list"></div>
         <div class="dock-empty" id="peerEmpty" hidden>
           <span class="empty-bracket" aria-hidden="true">[ ]</span>
           暂无在线节点<br>
-          对端运行 copywhere 后经 UDP 广播自动出现在这里
+          点「可被发现」让对端搜到你，<br>或点「搜索节点」找已开启可被发现的设备
         </div>
       </section>
     </div>
 
     <div class="dock-foot">
       <button class="chipbtn" id="btnOpenDir">打开接收目录</button>
-      <button class="chipbtn" id="btnCopyPairHint" title="在另一台机器同样打开 copywhere，即可互相发现">如何配对？</button>
+      <button class="chipbtn" id="btnCopyPairHint" title="蓝牙式配对：一方点「可被发现」，另一方点「搜索节点」，找到后点「配对」并在对端确认">如何配对？</button>
     </div>
   </aside>
 
@@ -272,8 +278,15 @@ try {
     <span id="miniSync">同步中</span>
     <span class="mini-count" id="miniCount">在线 0</span>
     <span class="grow"></span>
+    <button class="mini-link" id="btnMiniDiscover" title="蓝牙式配对：可被发现 / 搜索节点">发现</button>
     <button class="mini-link" id="btnMiniFavFilter" title="切换全部 / 仅看收藏">收藏</button>
     <button class="mini-link" id="btnMiniPause">暂停</button>
+  </div>
+
+  <div class="mini-disc" id="miniDisc" hidden>
+    <button class="mini-link" id="btnMiniDiscoverable" title="让附近的 copywhere 在窗口期内搜索到本机">可被发现</button>
+    <button class="mini-link accent" id="btnMiniScan" title="搜索窗口期内点过「可被发现」的设备">搜索节点</button>
+    <span class="mini-disc-txt" id="miniDiscTxt"></span>
   </div>
 
   <div class="mini-peers" id="miniPeers" aria-label="在线节点"></div>
@@ -331,7 +344,7 @@ try {
         <label class="field">
           <span class="field-label">节点名</span>
           <input type="text" id="cfgNodeName" autocomplete="off">
-          <span class="field-hint">对端设备坞里显示的名字，下一次广播生效</span>
+          <span class="field-hint">对端设备坞里显示的名字，下一次发现/保活发包生效</span>
         </label>
         <label class="field">
           <span class="field-label">接收目录</span>
@@ -425,7 +438,7 @@ try {
   <section class="modal" role="dialog" aria-modal="true" aria-labelledby="pairTitle">
     <h2 id="pairTitle">配对请求</h2>
     <p class="modal-text" id="pairText">—</p>
-    <p class="modal-hint">同意后双方交换独立配对令牌，之后可在窗口中随时解除。</p>
+    <p class="modal-hint">同意后双方交换独立配对令牌，之后自动保持连接（不必再开着「可被发现」），也可随时解除。</p>
     <div class="modal-acts">
       <button class="btn" id="btnPairDecline">拒绝</button>
       <button class="btn primary" id="btnPairAccept">接受配对</button>
