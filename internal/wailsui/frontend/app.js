@@ -9,6 +9,35 @@ const call = (method, ...args) => wails.Call.ByName(`${SVC}.${method}`, ...args)
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+// hlHTML 把搜索命中的子串包成 <mark>：先按纯文本切分再逐段转义，
+// 这样即使关键字里带 & < " 也不会切到 HTML 实体中间去。
+// 匹配规则是大小写不敏感的字面子串，与 Go 端 SQLite 的 LIKE 口径一致。
+function hlHTML(text, q) {
+  const s = String(text ?? "");
+  const needle = String(q || "");
+  if (!needle) return esc(s);
+  const hay = s.toLowerCase();
+  const low = needle.toLowerCase();
+  let out = "";
+  let i = 0;
+  for (;;) {
+    const at = hay.indexOf(low, i);
+    if (at < 0) {
+      out += esc(s.slice(i));
+      break;
+    }
+    out += esc(s.slice(i, at));
+    out += `<mark class="hl">${esc(s.slice(at, at + needle.length))}</mark>`;
+    i = at + needle.length;
+  }
+  return out;
+}
+
+// nameHTML 渲染文件名/文本：搜索态下高亮命中处，其余情况保持纯转义文本。
+function nameHTML(text) {
+  return app.search.q ? hlHTML(text, app.search.q) : esc(text);
+}
 const fmtBytes = (n) => {
   if (n == null || Number.isNaN(n)) return "—";
   if (n >= 1 << 30) return (n / (1 << 30)).toFixed(2) + " GB";
@@ -119,17 +148,19 @@ function copyRecordText(r) {
     .catch((e) => toast("复制失败: " + errText(e), true));
 }
 
-// 传输记录持久化：与旧浏览器面板同名（cw-feed），但 WebView2 与浏览器是两个
-// 独立的 origin/存储，旧面板的记录不会自动出现在这里（详见 README 已知限制）。
-const FEED_KEY = "cw-feed";
-const FEED_MAX = 400; // 最多保留的条数
-const FEED_TEXT_MAX = 2000; // 单条文本内容预览的最大字符数
-const FEED_WRITE_DELAY = 400; // 写盘去抖（ms）
+// 消息持久化：全部由 Go 端写进 ~/.copywhere/messages.db（SQLite）。
+// 前端不再自己维护 JSON / localStorage 副本——它只是这份数据的一个视图：
+//   - Records()        → 时间线窗口（清屏基线之后的最近记录）
+//   - Favorites()      → 收藏列表（全库，不受清屏影响）
+//   - SearchMessages() → 全库搜索（含已清屏隐藏的消息）
+const SEARCH_MAX = 200; // 搜索一次最多取回多少条（与 Go 端默认值一致）
+const SEARCH_DEBOUNCE = 220; // 搜索输入去抖（ms）
 
 const app = {
   state: null,
   peers: [],
-  feed: [],
+  feed: [], // 时间线窗口（全部视图）
+  favs: [], // 收藏（全库）
   recordsSeen: new Set(),
   settings: null,
   paired: [],
@@ -142,8 +173,12 @@ const app = {
   confirmFn: null,
   dragName: "",
   lastDate: "",
-  feedTimer: 0,
-  feedFilter: "all", // "all" | "fav"
+  favFilter: "all", // "all" | "fav"
+  search: { q: "", rows: [] }, // 搜索态：q 非空时时间线展示搜索结果
+  searchTimer: 0,
+  searchSeq: 0,
+  // 消息库计数快照（History）：用来区分"从来没有消息"和"清屏了但历史还在"
+  history: { total: 0, favorites: 0 },
   miniFavOnly: false, // 简约时间线是否仅显示收藏
   // 界面模式由 Go 端窗口控制器持有（wails-window.json），前端只缓存快照。
   ui: { mode: "standard", collapsed: false, edge: "right", alwaysOnTop: false },
@@ -250,19 +285,34 @@ async function loadRecords() {
   app.feed = [];
   app.recordsSeen.clear();
   app.lastDate = "";
-  // 先铺从 .copywhere/feed.json 读到的历史；若存在旧版 localStorage 记录则合并迁移
   for (const r of list) addRecord(r, true);
-  const legacy = loadPersistedFeed();
-  if (legacy.length > 0) {
-    for (const r of legacy) addRecord(r, true);
-    schedulePersistFeed();
-    try {
-      localStorage.removeItem(FEED_KEY);
-    } catch (e) { }
-  }
+  // 收藏是独立的一份全库数据（清屏也保留），必须单独取，不能从时间线里挑
+  await loadFavorites();
+  await loadHistory();
   updateFavBadges();
-  applyFeedFilter();
-  renderSub();
+  renderFeed();
+}
+
+// loadHistory 读取消息库计数（总条数 / 收藏条数），用于空态说明。
+async function loadHistory() {
+  try {
+    const st = await call("History");
+    if (st) app.history = { total: st.total || 0, favorites: st.favorites || 0 };
+  } catch (e) {
+    // 消息库不可用：保持上一次的快照即可，不影响列表渲染
+    console.warn("读取消息库计数失败", e);
+  }
+}
+
+async function loadFavorites() {
+  try {
+    const favs = await call("Favorites");
+    app.favs = (Array.isArray(favs) ? favs : []).map(normalizeRecord);
+  } catch (e) {
+    // 消息库不可用时不要拖垮启动：只把收藏当作空
+    app.favs = [];
+    console.warn("读取收藏失败", e);
+  }
 }
 
 async function loadLogs() {
@@ -272,99 +322,64 @@ async function loadLogs() {
   updateLogBadge();
 }
 
-// ---------- 传输记录持久化（~/.copywhere/feed.json） ----------
+// ---------------------------------------------------------------- 消息搜索
 
-// slimFeed 生成可写进 .copywhere/feed.json 的精简记录：去掉渲染用字段，
-// 文本内容截断，条数取最近 FEED_MAX 条。
-// text/path 必须一起持久化：丢了 text 会让文本记录在下次启动后显示成文件卡片。
-// fav 持久化保存用户的消息收藏状态。
-function slimFeed() {
-  return app.feed.slice(-FEED_MAX).map((r) => ({
-    id: r.id || "",
-    date: r.date || "",
-    time: r.time || "",
-    in: !!r.in,
-    peer: r.peer || "",
-    name: r.name || "",
-    size: r.size || 0,
-    status: r.status || "",
-    detail: String(r.detail || "").slice(0, FEED_TEXT_MAX),
-    path: r.path || "",
-    text: !!r.text,
-    fav: !!r.fav,
-  }));
+// onSearchInput 去抖触发搜索：连续输入时只查最后一次。
+function onSearchInput() {
+  const q = $("feedSearch").value.trim();
+  const clear = $("btnClearSearch");
+  if (clear) clear.hidden = !q;
+  if (app.searchTimer) clearTimeout(app.searchTimer);
+  if (!q) {
+    app.searchTimer = 0;
+    exitSearch();
+    return;
+  }
+  app.searchTimer = setTimeout(() => {
+    app.searchTimer = 0;
+    void runSearch(q);
+  }, SEARCH_DEBOUNCE);
 }
 
-// slimFav 生成可写进 ~/.copywhere/favorites.json 的精简收藏记录。
-// id 字段是跨文件的关联键，必须随收藏记录一并持久化。
-function slimFav(r) {
-  return {
-    id: r.id || "",
-    date: r.date || "",
-    time: r.time || "",
-    in: !!r.in,
-    peer: r.peer || "",
-    name: r.name || "",
-    size: r.size || 0,
-    status: r.status || "",
-    detail: String(r.detail || "").slice(0, FEED_TEXT_MAX),
-    path: r.path || "",
-    text: !!r.text,
-    fav: true,
-  };
-}
-
-// persistFavorites 将当前收藏列表写入 ~/.copywhere/favorites.json。
-function persistFavorites() {
-  const favs = app.feed.filter((r) => r.fav).map(slimFav);
-  call("SaveFavorites", favs).catch((e) => {
-    console.warn("保存收藏记录到 .copywhere 失败", e);
-  });
-}
-
-// loadPersistedFeed 读取旧版 localStorage 遗留的历史记录（用于平滑迁移到 .copywhere/feed.json）。
-function loadPersistedFeed() {
+// runSearch 调 Go 端在 SQLite 里做全库搜索（含清屏隐藏的消息）。
+async function runSearch(q) {
+  const seq = ++app.searchSeq;
+  let rows = [];
   try {
-    const raw = localStorage.getItem(FEED_KEY);
-    if (!raw) return [];
-    const list = JSON.parse(raw);
-    return Array.isArray(list) ? list : [];
+    const found = await call("SearchMessages", q, SEARCH_MAX);
+    rows = (Array.isArray(found) ? found : []).map(normalizeRecord);
   } catch (e) {
-    console.warn("读取旧版历史传输记录失败", e);
-    return [];
+    if (seq !== app.searchSeq) return;
+    app.search = { q, rows: [] };
+    renderFeed();
+    toast("搜索失败: " + errText(e), true);
+    return;
   }
+  // 请求期间用户又改了关键字：丢弃这次结果，避免结果与输入框不一致
+  if (seq !== app.searchSeq) return;
+  app.search = { q, rows };
+  renderFeed();
 }
 
-// schedulePersistFeed 去抖写入：新纪录密集到达时合并成一次写，落盘到 ~/.copywhere/feed.json。
-function schedulePersistFeed() {
-  if (app.feedTimer) clearTimeout(app.feedTimer);
-  app.feedTimer = setTimeout(() => {
-    app.feedTimer = 0;
-    try {
-      const slim = slimFeed();
-      call("SaveFeed", slim).catch((e) => {
-        console.warn("保存传输记录到 .copywhere 失败", e);
-      });
-    } catch (e) {
-      console.warn("保存传输记录失败", e);
-    }
-  }, FEED_WRITE_DELAY);
+// exitSearch 退出搜索态，回到「全部 / 收藏」视图。
+function exitSearch() {
+  app.searchSeq++; // 让在途搜索结果失效
+  const wasSearching = !!app.search.q;
+  app.search = { q: "", rows: [] };
+  if (wasSearching) renderFeed();
 }
 
-// clearPersistedFeed 清空 ~/.copywhere/feed.json 里的历史（「清空显示」时调用）。
-function clearPersistedFeed() {
-  if (app.feedTimer) {
-    clearTimeout(app.feedTimer);
-    app.feedTimer = 0;
+// clearSearch 清空输入框并退出搜索。
+function clearSearch() {
+  const input = $("feedSearch");
+  if (input) input.value = "";
+  const clear = $("btnClearSearch");
+  if (clear) clear.hidden = true;
+  if (app.searchTimer) {
+    clearTimeout(app.searchTimer);
+    app.searchTimer = 0;
   }
-  call("ClearFeed").catch((e) => {
-    console.warn("清空 .copywhere 传输记录失败", e);
-  });
-  try {
-    localStorage.removeItem(FEED_KEY);
-  } catch (e) {
-    console.warn("清空旧版 localStorage 传输记录失败", e);
-  }
+  exitSearch();
 }
 
 // ---------------------------------------------------------------- 界面模式（标准 / 简约）
@@ -531,7 +546,7 @@ function miniNearBottom() {
 }
 
 function miniFeedSignature() {
-  const source = app.miniFavOnly ? app.feed.filter((r) => r.fav) : app.feed;
+  const source = app.miniFavOnly ? app.favs : app.feed;
   const list = source.slice(-MINI_FEED_MAX);
   return (app.miniFavOnly ? "fav:" : "all:") + list.map((r) => (r.key || [r.date, r.time, r.in, r.name, r.detail].join("|")) + (r.fav ? ":1" : ":0")).join("~");
 }
@@ -539,7 +554,7 @@ function miniFeedSignature() {
 function renderMiniFeed() {
   const box = $("miniFeed");
   if (!box) return;
-  const source = app.miniFavOnly ? app.feed.filter((r) => r.fav) : app.feed;
+  const source = app.miniFavOnly ? app.favs : app.feed;
   const list = source.slice(-MINI_FEED_MAX);
   // 状态快照每 2 秒到达一次：内容没变就不重建 DOM，避免图片反复走 binding 读盘。
   const sig = miniFeedSignature();
@@ -898,11 +913,14 @@ function renderSub() {
   const st = app.state || {};
   const today = localDateStr(new Date());
   const todayCount = app.feed.filter((r) => r.date === today).length;
-  const favCount = app.feed.filter((r) => r.fav).length;
-  if (app.feedFilter === "fav") {
-    $("stageSub").textContent = `在线 ${app.peers.length} · 已配对 ${st.pairedCount || 0} · 收藏 ${favCount} 条`;
+  const favCount = app.favs.length;
+  const head = `在线 ${app.peers.length} · 已配对 ${st.pairedCount || 0}`;
+  if (app.search.q) {
+    $("stageSub").textContent = `${head} · 搜索「${app.search.q}」命中 ${app.search.rows.length} 条`;
+  } else if (app.favFilter === "fav") {
+    $("stageSub").textContent = `${head} · 收藏 ${favCount} 条`;
   } else {
-    $("stageSub").textContent = `在线 ${app.peers.length} · 已配对 ${st.pairedCount || 0} · 今日 ${todayCount} 条` + (favCount > 0 ? ` · 收藏 ${favCount}` : "");
+    $("stageSub").textContent = `${head} · 今日 ${todayCount} 条` + (favCount > 0 ? ` · 收藏 ${favCount}` : "");
   }
   const hint = $("composerHint");
   if (hint) {
@@ -1206,36 +1224,112 @@ function syncDiscTicker(active) {
 
 // ---------------------------------------------------------------- 时间线
 
+// normalizeRecord 补齐渲染需要的派生字段。
+// key 用数据库主键（Go 端保证每条消息都有 ID）：它既是 DOM 的 dataset.key，
+// 也是收藏/去重的关联键。
+function normalizeRecord(r) {
+  if (!r) return null;
+  const key = r.id || [r.date, r.time, r.in ? 1 : 0, r.peer, r.name, r.size, r.detail].join("|");
+  return { ...r, key, text: isTextRecord(r), fav: !!r.fav };
+}
+
+// feedRows 返回当前视图要展示的记录：
+//   搜索态 > 收藏视图 > 全部视图。
+function feedRows() {
+  if (app.search.q) return app.search.rows;
+  if (app.favFilter === "fav") return app.favs;
+  return app.feed;
+}
+
+// clearRows 只移除消息行与日期分隔，保留 timeline 里的三个空态块。
+function clearRows() {
+  const timeline = $("timeline");
+  if (!timeline) return;
+  for (const node of timeline.querySelectorAll(".chat-row, .fdate")) node.remove();
+}
+
+// renderFeed 全量重绘时间线（切换视图、清屏、搜索、收藏变化时用）。
+function renderFeed() {
+  const timeline = $("timeline");
+  if (!timeline) return;
+  clearRows();
+  app.lastDate = "";
+  const rows = feedRows();
+  for (const r of rows) {
+    if (r.date !== app.lastDate) {
+      app.lastDate = r.date;
+      timeline.appendChild(dateSeparator(r.date));
+    }
+    timeline.appendChild(recordRow(r));
+  }
+  applyEmptyStates();
+  renderSub();
+  scrollToBottom();
+}
+
+// feedEmptyCopy 缓存 index.html 里的默认空态文案：切成「已清屏」说明后还能切回来。
+let feedEmptyCopy = null;
+
+function rememberFeedEmptyCopy() {
+  const box = $("feedEmpty");
+  if (!box || feedEmptyCopy) return;
+  const t = box.querySelector(".fe-title");
+  const h = box.querySelector(".fe-hint");
+  feedEmptyCopy = { title: t ? t.textContent : "", hint: h ? h.textContent : "" };
+}
+
+// applyEmptyStates 决定三个空态块显示哪一个。
+function applyEmptyStates() {
+  const empty = $("feedEmpty");
+  const favEmpty = $("favEmpty");
+  const searchEmpty = $("searchEmpty");
+  const rows = feedRows().length;
+  const searching = !!app.search.q;
+  const favView = !searching && app.favFilter === "fav";
+  if (empty) empty.hidden = searching || favView || rows > 0;
+  if (favEmpty) favEmpty.hidden = !favView || rows > 0;
+  if (searchEmpty) searchEmpty.hidden = !searching || rows > 0;
+
+  // 时间线空了但消息库里还有历史 = 上次清屏留下的，别让用户以为消息丢了。
+  const clearedOnly = !searching && !favView && rows === 0 && (app.history.total || 0) > 0;
+  const title = empty && empty.querySelector(".fe-title");
+  const hint = empty && empty.querySelector(".fe-hint");
+  if (title && hint && feedEmptyCopy) {
+    if (clearedOnly) {
+      title.textContent = "已清屏";
+      hint.textContent =
+        `清屏只隐藏了时间线，消息没有删除：本地消息库仍有 ${app.history.total} 条历史` +
+        (app.history.favorites > 0 ? `（含 ${app.history.favorites} 条收藏）` : "") +
+        `。用上方搜索（Ctrl+F）可以找回更早的记录。`;
+    } else {
+      title.textContent = feedEmptyCopy.title;
+      hint.textContent = feedEmptyCopy.hint;
+    }
+  }
+}
+
 function addRecord(r, silent) {
-  if (!r) return;
-  // 兼容旧版 localStorage：当时 slimFeed 没有存 text 字段，重启后文本记录
-  // 会退化成文件卡片。这里统一归一化，之后的时间线/简约面板都只看 r.text。
-  const key = [r.date, r.time, r.in ? 1 : 0, r.peer, r.name, r.size, r.detail].join("|");
-  if (app.recordsSeen.has(key)) return;
-  app.recordsSeen.add(key);
-  // rec 同时是 app.feed 里的元素和传给 recordRow 的对象，共享同一引用，
-  // 确保 toggleRecordFav(r) 修改 r.fav 后 app.feed.filter(r=>r.fav) 能感知到。
-  const rec = { ...r, text: isTextRecord(r), fav: !!r.fav, key };
+  const rec = normalizeRecord(r);
+  if (!rec) return;
+  if (app.recordsSeen.has(rec.key)) return;
+  app.recordsSeen.add(rec.key);
   app.feed.push(rec);
 
-  const timeline = $("timeline");
-  $("feedEmpty").hidden = true;
-  const near = nearBottom();
-  if (rec.date !== app.lastDate) {
-    app.lastDate = rec.date;
-    const sep = dateSeparator(rec.date);
-    if (app.feedFilter === "fav" && !rec.fav) sep.hidden = true;
-    timeline.appendChild(sep);
+  // 只有「全部」视图且没在搜索时才增量追加：其余视图由 renderFeed 统一重绘，
+  // 否则新消息会混进收藏/搜索结果列表里。
+  if (!app.search.q && app.favFilter === "all") {
+    const timeline = $("timeline");
+    const near = nearBottom();
+    if (rec.date !== app.lastDate) {
+      app.lastDate = rec.date;
+      timeline.appendChild(dateSeparator(rec.date));
+    }
+    timeline.appendChild(recordRow(rec));
+    applyEmptyStates();
+    if (near || silent) scrollToBottom();
   }
-  const row = recordRow(rec);
-  if (app.feedFilter === "fav" && !rec.fav) {
-    row.hidden = true;
-  }
-  timeline.appendChild(row);
   renderSub();
   updateFavBadges();
-  if (!silent) schedulePersistFeed();
-  if (near || silent) scrollToBottom();
   // 简约面板可见时增量重绘；收起成图标时只把新记录记到角标上。
   if (app.ui && app.ui.mode === "mini" && app.ui.collapsed) bumpMiniBadge();
   else syncMini();
@@ -1372,9 +1466,13 @@ function updateMiniRowFav(row, r) {
   }
 }
 
+// toggleRecordFav 收藏 / 取消收藏：先改本地视图，再落库（失败回滚）。
+// 收藏状态存在本地消息库的 fav 列，不再另存一份 JSON 副本。
 function toggleRecordFav(r) {
   if (!r) return;
-  r.fav = !r.fav;
+  const next = !r.fav;
+  r.fav = next;
+  syncFavList(r);
 
   // 同步标准界面所有匹配当前记录 key 的 DOM 行
   if (r.key) {
@@ -1395,7 +1493,13 @@ function toggleRecordFav(r) {
   }
 
   updateFavBadges();
-  applyFeedFilter();
+  // 收藏视图下取消收藏需要把这条从列表里移走；搜索/全部视图只需就地更新星标。
+  if (app.favFilter === "fav" && !app.search.q) {
+    renderFeed();
+  } else {
+    applyEmptyStates();
+    renderSub();
+  }
 
   // 若处于简约模式
   if (app.ui && app.ui.mode === "mini") {
@@ -1409,68 +1513,51 @@ function toggleRecordFav(r) {
     }
   }
 
-  // 写 feed.json（保留 fav 标记）+ 写 favorites.json（收藏独立文件）
-  schedulePersistFeed();
-  persistFavorites();
+  call("SetRecordFav", r.key, next)
+    .then(() => updateFavBadges())
+    .catch((e) => {
+      // 落库失败：把本地状态改回去，避免界面与消息库不一致
+      r.fav = !next;
+      syncFavList(r);
+      updateFavBadges();
+      renderFeed();
+      toast("收藏失败: " + errText(e), true);
+    });
 }
 
-function applyFeedFilter() {
-  const isFavView = app.feedFilter === "fav";
-  const rows = document.querySelectorAll("#timeline .chat-row");
-  for (const row of rows) {
-    const isFav = row.classList.contains("is-fav");
-    row.hidden = isFavView && !isFav;
+// syncFavList 让 app.favs 与单条记录的收藏状态保持一致。
+function syncFavList(r) {
+  if (!r.key) return;
+  const idx = app.favs.findIndex((x) => x.key === r.key);
+  if (r.fav && idx < 0) {
+    app.favs.push(normalizeRecord({ ...r, fav: true }));
+    app.favs.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  } else if (!r.fav && idx >= 0) {
+    app.favs.splice(idx, 1);
   }
-
-  const timeline = $("timeline");
-  if (timeline) {
-    const dates = timeline.querySelectorAll(".fdate");
-    dates.forEach((d) => {
-      let next = d.nextElementSibling;
-      let hasVisible = false;
-      while (next && !next.classList.contains("fdate")) {
-        if (next.classList.contains("chat-row") && !next.hidden) {
-          hasVisible = true;
-          break;
-        }
-        next = next.nextElementSibling;
-      }
-      d.hidden = !hasVisible;
-    });
-  }
-
-  const emptyAll = $("feedEmpty");
-  const emptyFav = $("favEmpty");
-  const totalFavs = app.feed.filter((r) => r.fav).length;
-
-  if (isFavView) {
-    if (emptyAll) emptyAll.hidden = true;
-    if (emptyFav) emptyFav.hidden = totalFavs > 0;
-  } else {
-    if (emptyFav) emptyFav.hidden = true;
-    if (emptyAll) emptyAll.hidden = app.feed.length > 0;
-  }
-
-  renderSub();
 }
 
 function setFeedFilter(filter) {
-  app.feedFilter = filter;
+  const next = filter === "fav" ? "fav" : "all";
+  if (next === app.favFilter) return;
+  app.favFilter = next;
   const filterAll = $("filterAll");
   const filterFav = $("filterFav");
   if (filterAll) {
-    filterAll.classList.toggle("active", filter === "all");
-    filterAll.setAttribute("aria-selected", filter === "all" ? "true" : "false");
+    filterAll.classList.toggle("active", next === "all");
+    filterAll.setAttribute("aria-selected", next === "all" ? "true" : "false");
   }
   if (filterFav) {
-    filterFav.classList.toggle("active", filter === "fav");
-    filterFav.setAttribute("aria-selected", filter === "fav" ? "true" : "false");
+    filterFav.classList.toggle("active", next === "fav");
+    filterFav.setAttribute("aria-selected", next === "fav" ? "true" : "false");
   }
-  applyFeedFilter();
+  // 切换视图即退出搜索：否则会看到"点了收藏却还是搜索结果"的困惑
+  if (app.search.q) clearSearch();
+  else renderFeed();
 }
 
 function updateFavBadges() {
-  const count = app.feed.filter((r) => r.fav).length;
+  const count = app.favs.length;
   const badge = $("favBadge");
   if (badge) {
     badge.textContent = String(count);
@@ -1482,7 +1569,7 @@ function updateFavBadges() {
 function updateMiniFavBtn() {
   const btn = $("btnMiniFavFilter");
   if (!btn) return;
-  const count = app.feed.filter((r) => r.fav).length;
+  const count = app.favs.length;
   btn.textContent = count > 0 ? `收藏 (${count})` : "收藏";
   btn.classList.toggle("active", app.miniFavOnly);
   btn.title = app.miniFavOnly ? "切换回全部消息" : "仅查看已收藏消息";
@@ -1499,7 +1586,10 @@ function renderRecordBody(r) {
   if (r.text) {
     const d = document.createElement("div");
     d.className = "b-text";
-    d.textContent = r.detail && r.detail.trim() ? r.detail : r.name;
+    const text = r.detail && r.detail.trim() ? r.detail : r.name;
+    // 搜索态才走 innerHTML（为了高亮），平时仍用 textContent，避免任何注入面。
+    if (app.search.q) d.innerHTML = hlHTML(text, app.search.q);
+    else d.textContent = text;
     d.title = "点击展开 / 收起；双击复制";
     d.onclick = (e) => {
       if (e.detail > 1) return; // 双击只负责复制
@@ -1552,7 +1642,7 @@ function fileCard(r) {
   card.innerHTML = `
     <div class="fico ${cls}">${esc(label)}</div>
     <div class="finfo">
-      <div class="fcard-name" title="${esc(r.name)}">${esc(r.name || "（无名称）")}</div>
+      <div class="fcard-name" title="${esc(r.name)}">${nameHTML(r.name || "（无名称）")}</div>
       <div class="fcard-line">
         <span>${fmtBytes(r.size)}</span>
         ${failed && r.status ? `<span class="fcard-status">${esc(r.status)}</span>` : ""}
@@ -1886,10 +1976,13 @@ async function respondPair(accept) {
 
 async function openSettings() {
   try {
-    const [s, paired, info] = await Promise.all([call("Settings"), call("Paired"), call("Info")]);
+    const [s, paired, info, hist] = await Promise.all([
+      call("Settings"), call("Paired"), call("Info"), call("History"),
+    ]);
     app.settings = s;
     app.paired = Array.isArray(paired) ? paired : [];
     app.info = info;
+    if (hist) app.history = { total: hist.total || 0, favorites: hist.favorites || 0 };
     fillSettings(s);
     renderPaired();
     fillAbout();
@@ -1899,6 +1992,7 @@ async function openSettings() {
     toast("打开设置失败: " + errText(e), true);
   }
 }
+
 
 function fillSettings(s) {
   if (!s) return;
@@ -1923,6 +2017,7 @@ function fillAbout() {
   const info = app.info || {};
   $("aboutVersion").textContent = info.version || st.version || "—";
   $("aboutConfig").textContent = info.configPath || st.configPath || "—";
+  $("aboutMessages").textContent = info.messagesPath || "—";
   $("aboutReceiveDir").textContent = info.receiveDir || st.receiveDir || "—";
   $("aboutPorts").textContent = app.settings
     ? `发现 ${app.settings.discoveryPort}/udp · 传输 ${app.settings.transferPort}/tcp · KVM ${app.settings.kvmPort}/tcp`
@@ -2168,12 +2263,36 @@ function switchView(name) {
 // ---------------------------------------------------------------- 静态 UI 绑定
 
 function bindStaticUI() {
+  rememberFeedEmptyCopy();
   document.querySelectorAll(".tabs button").forEach((b) => {
     b.addEventListener("click", () => switchView(b.dataset.view));
   });
 
   $("filterAll").onclick = () => setFeedFilter("all");
   $("filterFav").onclick = () => setFeedFilter("fav");
+
+  // ---------- 消息搜索（Ctrl+F） ----------
+  const searchInput = $("feedSearch");
+  searchInput.addEventListener("input", onSearchInput);
+  searchInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      clearSearch();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (app.searchTimer) {
+        clearTimeout(app.searchTimer);
+        app.searchTimer = 0;
+      }
+      const q = searchInput.value.trim();
+      if (q) void runSearch(q);
+    }
+  });
+  $("btnClearSearch").onclick = () => {
+    clearSearch();
+    searchInput.focus();
+  };
 
   $("btnPause").onclick = togglePause;
   $("btnTheme").onclick = cycleTheme;
@@ -2260,35 +2379,29 @@ function bindStaticUI() {
     }
   };
 
+  // 清屏：只推进 Go 端的「加载基线」，消息一条都不删——更早的消息仍留在本地
+  // 消息库（SQLite）里，随时可以用搜索找回来，收藏也不受影响。
   $("btnClearFeed").onclick = () => {
-    const favCount = app.feed.filter((r) => r.fav).length;
-    const msg = favCount > 0
-      ? `清空本窗口的时间线显示与历史记录。\n当前有 ${favCount} 条已收藏消息，将自动安全保留。`
-      : "清空本窗口的时间线显示与历史记录（不影响对端与已传输的文件）。";
-    confirmAction("清空显示", msg, "清空", () => {
-      const favs = app.feed.filter((r) => r.fav);
-      const timeline = $("timeline");
-      const empty = $("feedEmpty");
-      const favEmpty = $("favEmpty");
-      timeline.innerHTML = "";
-      if (empty) timeline.appendChild(empty);
-      if (favEmpty) timeline.appendChild(favEmpty);
-
-      app.feed = [];
-      app.recordsSeen.clear();
-      app.lastDate = "";
-      for (const r of favs) {
-        addRecord(r, true);
+    const visible = app.feed.length;
+    const favCount = app.favs.length;
+    const msg = `清屏只把时间线清到此刻：消息不会删除，之后仍可用搜索找回。\n` +
+      `当前显示 ${visible} 条` + (favCount > 0 ? `，收藏 ${favCount} 条不受影响` : "") + "。";
+    confirmAction("清屏", msg, "清屏", async () => {
+      try {
+        const hidden = await call("ClearFeed");
+        clearSearch();
+        app.feed = [];
+        app.recordsSeen.clear();
+        app.lastDate = "";
+        await loadHistory();
+        renderFeed();
+        updateFavBadges();
+        syncMini();
+        const n = typeof hidden === "number" ? hidden : visible;
+        toast(`已清屏：隐藏 ${n} 条消息，历史仍保存在本地消息库`);
+      } catch (e) {
+        toast("清屏失败: " + errText(e), true);
       }
-      if (favs.length > 0) {
-        schedulePersistFeed();
-      } else {
-        clearPersistedFeed();
-      }
-      updateFavBadges();
-      applyFeedFilter();
-      renderSub();
-      syncMini();
     });
   };
 
@@ -2360,6 +2473,12 @@ function bindStaticUI() {
     } else if (mod && e.key === ",") {
       e.preventDefault();
       openSettings();
+    } else if (mod && e.key.toLowerCase() === "f") {
+      // Ctrl+F：聚焦消息搜索（搜索走本地消息库，不受当前视图限制）
+      e.preventDefault();
+      switchView("workspace");
+      $("feedSearch").focus();
+      $("feedSearch").select();
     } else if (mod && e.key.toLowerCase() === "l") {
       e.preventDefault();
       app.logOpen ? closeLogs() : openLogs();
@@ -2381,3 +2500,4 @@ boot().catch((e) => {
   console.error("前端启动失败", e);
   toast("前端启动失败: " + errText(e), true);
 });
+

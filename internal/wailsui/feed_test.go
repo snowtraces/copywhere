@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -13,344 +12,453 @@ import (
 	"copywhere/internal/record"
 )
 
-func TestFeedFilePath(t *testing.T) {
+// newTestService 造一个绑定到临时目录的服务（消息库落在 tempdir 里）。
+func newMessageTestService(t *testing.T) (*Service, *panel.Bus) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatalf("config.Default: %v", err)
+	}
+	cfg.Path = filepath.Join(dir, "config.json")
+	bus := panel.NewBus()
+	svc := NewService(newFakeCore(), cfg, cfg.Path, bus)
+	t.Cleanup(svc.Close)
+	return svc, bus
+}
+
+func TestMessagesFilePath(t *testing.T) {
 	custom := filepath.Join(t.TempDir(), "config.json")
-	got := feedFilePath(custom)
-	want := filepath.Join(filepath.Dir(custom), "feed.json")
-	if got != want {
-		t.Fatalf("feedFilePath(%q) = %q, want %q", custom, got, want)
+	if got, want := messagesFilePath(custom), filepath.Join(filepath.Dir(custom), "messages.db"); got != want {
+		t.Fatalf("messagesFilePath(%q) = %q, want %q", custom, got, want)
 	}
 
-	def := feedFilePath("")
 	home, _ := os.UserHomeDir()
-	expectedDef := filepath.Join(home, ".copywhere", "feed.json")
-	if def != expectedDef {
-		t.Fatalf("feedFilePath(\"\") = %q, want %q", def, expectedDef)
+	if got, want := messagesFilePath(""), filepath.Join(home, ".copywhere", "messages.db"); got != want {
+		t.Fatalf("messagesFilePath(\"\") = %q, want %q", got, want)
+	}
+	// 旧 JSON 文件路径只用于迁移，必须仍在同一目录
+	if got, want := legacyFilePath(custom, legacyFeedName), filepath.Join(filepath.Dir(custom), "feed.json"); got != want {
+		t.Fatalf("legacyFilePath = %q, want %q", got, want)
 	}
 }
 
-func TestFeedSaveAndLoad(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "sub", "feed.json")
-
-	// 文件尚不存在时返回 nil
-	if list := loadFeed(p); list != nil {
-		t.Fatalf("loadFeed 尚未存在的文件应返回 nil，实际返回 %v", list)
+func TestDeriveTS(t *testing.T) {
+	got := deriveTS(panel.FileView{Date: "2026-11-13", Time: "10:00:00"})
+	want := time.Date(2026, 11, 13, 10, 0, 0, 0, time.Local).UnixMilli()
+	if got != want {
+		t.Fatalf("deriveTS = %d, want %d", got, want)
 	}
-
-	input := []panel.FileView{
-		{
-			Time:   "10:00:00",
-			Date:   "2026-11-13",
-			In:     true,
-			Peer:   "Alice",
-			Name:   "file1.txt",
-			Size:   100,
-			Status: "成功",
-			Detail: "接收成功",
-			Path:   `C:\tmp\file1.txt`,
-			Text:   false,
-		},
-		{
-			Time:   "10:01:00",
-			Date:   "2026-11-13",
-			In:     false,
-			Peer:   "Bob",
-			Name:   "hello",
-			Size:   5,
-			Status: "成功",
-			Detail: "hello",
-			Text:   true,
-		},
+	// 只有日期
+	if ts := deriveTS(panel.FileView{Date: "2026-11-13"}); ts != time.Date(2026, 11, 13, 0, 0, 0, 0, time.Local).UnixMilli() {
+		t.Fatalf("只有日期时 deriveTS = %d", ts)
 	}
-
-	if err := saveFeed(p, input); err != nil {
-		t.Fatalf("saveFeed: %v", err)
+	// 完全无法解析：0（排在最前，不影响新消息）
+	if ts := deriveTS(panel.FileView{}); ts != 0 {
+		t.Fatalf("空记录 deriveTS = %d, want 0", ts)
 	}
-
-	// 确认写入的文件是合法的 JSON 数组
-	raw, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatalf("os.ReadFile: %v", err)
-	}
-	var check []panel.FileView
-	if err := json.Unmarshal(raw, &check); err != nil {
-		t.Fatalf("JSON 反序列化失败: %v", err)
-	}
-	if len(check) != 2 {
-		t.Fatalf("文件记录数 = %d，期望 2", len(check))
-	}
-
-	// loadFeed 读回
-	loaded := loadFeed(p)
-	if len(loaded) != 2 {
-		t.Fatalf("loaded 长度 = %d, 期望 2", len(loaded))
-	}
-	if loaded[0].Name != "file1.txt" || !loaded[0].In || loaded[0].Text {
-		t.Fatalf("loaded[0] 不匹配: %+v", loaded[0])
-	}
-	if loaded[1].Name != "hello" || loaded[1].In || !loaded[1].Text {
-		t.Fatalf("loaded[1] 不匹配: %+v", loaded[1])
+	if ts := deriveTS(panel.FileView{Date: "不是日期"}); ts != 0 {
+		t.Fatalf("非法日期 deriveTS = %d, want 0", ts)
 	}
 }
 
-func TestFeedCorruptFile(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "feed.json")
-	if err := os.WriteFile(p, []byte("invalid json content{{{"), 0o600); err != nil {
-		t.Fatalf("写坏文件: %v", err)
+func TestViewStoreRoundTrip(t *testing.T) {
+	r := panel.FileView{
+		Date: "2026-11-30", Time: "09:30:15", In: true, Peer: "Alice",
+		Name: "报告.docx", Size: 1024, Status: "成功", Detail: `D:\接收\报告.docx`,
+		Path: `D:\接收\报告.docx`, Fav: true,
 	}
-
-	// 读取损坏文件不应崩溃，返回 nil
-	list := loadFeed(p)
-	if list != nil {
-		t.Fatalf("损坏文件应返回 nil，实际返回 %v", list)
+	m := viewToStore(r)
+	if m.TS == 0 {
+		t.Fatal("viewToStore 应根据 date+time 补出 TS")
 	}
-}
-
-func TestFeedSanitize(t *testing.T) {
-	// 超长条数测试（超过 400 条）
-	total := maxFeedRecords + 50
-	items := make([]panel.FileView, total)
-	for i := 0; i < total; i++ {
-		items[i] = panel.FileView{
-			Name: string(rune('a' + (i % 26))),
-			Size: int64(i),
-		}
+	if m.ID == "" {
+		t.Fatal("viewToStore 应派生 ID")
 	}
-	cleaned := sanitizeFeed(items)
-	if len(cleaned) != maxFeedRecords {
-		t.Fatalf("sanitizeFeed 后长度 = %d，期望 %d", len(cleaned), maxFeedRecords)
-	}
-	// 保留的是最近的记录（末尾的）
-	if cleaned[0].Size != 50 || cleaned[len(cleaned)-1].Size != int64(total-1) {
-		t.Fatalf("保留的记录窗口不正确")
-	}
-
-	// 超长 Detail 测试（超过 2000 字符）
-	longDetail := strings.Repeat("字", maxFeedDetailLen+100)
-	single := []panel.FileView{{
-		Name:   "long.txt",
-		Detail: longDetail,
-	}}
-	cleanedSingle := sanitizeFeed(single)
-	if runes := []rune(cleanedSingle[0].Detail); len(runes) != maxFeedDetailLen {
-		t.Fatalf("Detail 字符数 = %d，期望裁剪到 %d", len(runes), maxFeedDetailLen)
-	}
-
-	// sanitizeFeed 应为每条记录派生 ID
-	if cleanedSingle[0].ID == "" {
-		t.Fatal("sanitizeFeed 后记录缺少 ID")
+	back := storeToView(m)
+	if back.ID != m.ID || back.TS != m.TS || back.Name != r.Name || !back.In || !back.Fav || back.Text {
+		t.Fatalf("转换后字段不一致: %+v", back)
 	}
 }
 
-func TestRecordIDStability(t *testing.T) {
-	// 相同属性的记录应派生出相同 ID
-	r1 := panel.FileView{
-		Date: "2026-11-13", Time: "10:00:00", In: true, Peer: "Alice",
-		Name: "file.txt", Size: 100, Text: false, Detail: "hello",
-	}
-	r2 := r1 // 完全相同
-	panel.EnsureRecordID(&r1)
-	panel.EnsureRecordID(&r2)
-	if r1.ID != r2.ID {
-		t.Fatalf("相同记录应派生相同 ID: %q vs %q", r1.ID, r2.ID)
+func TestServiceStartsEmptyAndPersistsRecords(t *testing.T) {
+	svc, _ := newMessageTestService(t)
+	if got := len(svc.Records()); got != 0 {
+		t.Fatalf("首次启动时间线应为空，实际 %d 条", got)
 	}
 
-	// 任意字段不同，ID 应不同
-	r3 := r1
-	r3.Name = "other.txt"
-	r3.ID = ""
-	panel.EnsureRecordID(&r3)
-	if r3.ID == r1.ID {
-		t.Fatalf("不同记录 ID 不应相同: both = %q", r1.ID)
-	}
-
-	// 已有 ID 的记录不会被覆盖
-	r4 := panel.FileView{ID: "my-custom-id", Name: "x.txt"}
-	panel.EnsureRecordID(&r4)
-	if r4.ID != "my-custom-id" {
-		t.Fatalf("已有 ID 被意外修改: %q", r4.ID)
-	}
-}
-
-func TestFavoritesFileRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	favFile := filepath.Join(dir, "favorites.json")
-
-	favs := []panel.FileView{
-		{ID: "msg_aaa", Date: "2026-11-13", Time: "10:00:00", Name: "note.txt", Size: 5, Text: true, Detail: "hi"},
-		{ID: "msg_bbb", Date: "2026-11-13", Time: "11:00:00", Name: "image.png", Size: 2048},
-	}
-	if err := saveFavorites(favFile, favs); err != nil {
-		t.Fatalf("saveFavorites: %v", err)
-	}
-
-	loaded := loadFavorites(favFile)
-	if len(loaded) != 2 {
-		t.Fatalf("loadFavorites 返回条数 = %d，期望 2", len(loaded))
-	}
-	// 所有加载的收藏条目 Fav 字段必须为 true，ID 必须保持
-	for _, r := range loaded {
-		if !r.Fav {
-			t.Errorf("loadFavorites: 条目 %q Fav 应为 true", r.Name)
-		}
-		if r.ID == "" {
-			t.Errorf("loadFavorites: 条目 %q 缺少 ID", r.Name)
-		}
-	}
-	if loaded[0].ID != "msg_aaa" || loaded[1].ID != "msg_bbb" {
-		t.Fatalf("ID 未正确保留: %v", []string{loaded[0].ID, loaded[1].ID})
-	}
-}
-
-func TestSaveFavoritesAndFeedSync(t *testing.T) {
-	dir := t.TempDir()
-	cfg, err := config.Default()
-	if err != nil {
-		t.Fatalf("config.Default: %v", err)
-	}
-	cfg.Path = filepath.Join(dir, "config.json")
-
-	core := newFakeCore()
-	bus := panel.NewBus()
-	svc := NewService(core, cfg, cfg.Path, bus)
-
-	// 追加两条 feed 记录
-	r1 := panel.FileView{Date: "2026-11-13", Time: "09:00:00", Name: "a.txt", Size: 1}
-	r2 := panel.FileView{Date: "2026-11-13", Time: "09:01:00", Name: "b.txt", Size: 2}
-	panel.EnsureRecordID(&r1)
-	panel.EnsureRecordID(&r2)
-	svc.appendFeedRecord(r1)
-	svc.appendFeedRecord(r2)
-
-	// 收藏 r1
-	favToSave := []panel.FileView{r1}
-	favToSave[0].Fav = true
-	if err := svc.SaveFavorites(favToSave); err != nil {
-		t.Fatalf("SaveFavorites: %v", err)
-	}
-
-	// feed 中 r1 应被打上 Fav=true，r2 保持 false
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli(), Name: "a.txt", Size: 1})
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli() + 1, Name: "b.txt", Size: 2})
 	recs := svc.Records()
 	if len(recs) != 2 {
-		t.Fatalf("Records() 返回条数 = %d，期望 2", len(recs))
+		t.Fatalf("Records() = %d 条，期望 2", len(recs))
 	}
-	for _, r := range recs {
-		if r.Name == "a.txt" && !r.Fav {
-			t.Errorf("feed 中 a.txt Fav 应为 true，实际 false")
-		}
-		if r.Name == "b.txt" && r.Fav {
-			t.Errorf("feed 中 b.txt Fav 应为 false，实际 true")
-		}
+	if recs[0].ID == "" || recs[1].ID == "" {
+		t.Fatal("Records() 里的记录必须有 ID")
 	}
 
-	// favorites.json 应独立落盘，仅含 r1
-	favFile := filepath.Join(dir, "favorites.json")
-	onDiskFavs := loadFavorites(favFile)
-	if len(onDiskFavs) != 1 || onDiskFavs[0].ID != r1.ID {
-		t.Fatalf("favorites.json 内容不符合预期: %+v", onDiskFavs)
+	// 重复写入同一条（同 ID）不应重复出现在时间线
+	svc.appendFeedRecord(recs[0])
+	if got := len(svc.Records()); got != 2 {
+		t.Fatalf("重复记录应去重，实际 %d 条", got)
 	}
 
-	// feed.json 中不应包含收藏内容（fav 标记只在内存中用于展示，落盘到 feed.json 仅标记）
-	svc.FlushFeed()
-	onDiskFeed := loadFeed(filepath.Join(dir, "feed.json"))
-	if len(onDiskFeed) != 2 {
-		t.Fatalf("feed.json 条数 = %d，期望 2", len(onDiskFeed))
+	// 换一个服务实例（同一目录）验证已经落库
+	cfgPath := svc.cfgPath
+	cfg := svc.cfg
+	bus := panel.NewBus()
+	svc2 := NewService(newFakeCore(), cfg, cfgPath, bus)
+	defer svc2.Close()
+	if got := len(svc2.Records()); got != 2 {
+		t.Fatalf("重开后 Records() = %d 条，期望 2（应来自 SQLite）", got)
 	}
-
-	// Favorites() 返回正确
-	favs := svc.Favorites()
-	if len(favs) != 1 || favs[0].ID != r1.ID {
-		t.Fatalf("Favorites() 返回不符: %+v", favs)
+	// 消息库文件必须真实存在
+	if _, err := os.Stat(messagesFilePath(cfgPath)); err != nil {
+		t.Fatalf("messages.db 不存在: %v", err)
 	}
 }
 
-func TestServiceRecordsAndFeedOperations(t *testing.T) {
-	dir := t.TempDir()
-	cfg, err := config.Default()
+func TestClearFeedOnlyMovesBaseline(t *testing.T) {
+	svc, bus := newMessageTestService(t)
+	now := time.Now().UnixMilli()
+	svc.appendFeedRecord(panel.FileView{TS: now, Name: "旧消息.txt", Size: 1, Detail: "季度报告内容"})
+	bus.AddFile(record.File{Time: time.Now(), Name: "总线.txt"})
+	if got := len(svc.Records()); got != 1 {
+		t.Fatalf("清屏前时间线 = %d 条，期望 1", got)
+	}
+
+	hidden, err := svc.ClearFeed()
 	if err != nil {
-		t.Fatalf("config.Default: %v", err)
-	}
-	cfg.Path = filepath.Join(dir, "config.json")
-	feedFile := filepath.Join(dir, "feed.json")
-
-	// 预先写入一条历史数据
-	initial := []panel.FileView{{
-		Time: "09:00:00", Date: "2026-11-13", Name: "hist.txt", Size: 10,
-	}}
-	if err := saveFeed(feedFile, initial); err != nil {
-		t.Fatalf("saveFeed: %v", err)
-	}
-
-	core := newFakeCore()
-	bus := panel.NewBus()
-	// 在总线中放入一条启动前收到的文件记录
-	bus.AddFile(record.File{
-		Time: time.Now(), Name: "live.txt", Size: 20,
-	})
-
-	svc := NewService(core, cfg, cfg.Path, bus)
-
-	// Records 应包含历史记录 + 总线记录（共 2 条）
-	recs := svc.Records()
-	if len(recs) != 2 {
-		t.Fatalf("Records() 返回条数 = %d，期望 2（含预置与总线记录）", len(recs))
-	}
-	if recs[0].Name != "hist.txt" || recs[1].Name != "live.txt" {
-		t.Fatalf("Records() 内容不符合预期: %+v", recs)
-	}
-
-	// 追加一条新记录
-	svc.appendFeedRecord(panel.FileView{
-		Time: "11:00:00", Date: "2026-11-13", Name: "new.txt", Size: 30,
-	})
-	if len(svc.Records()) != 3 {
-		t.Fatalf("appendFeedRecord 后条数 = %d，期望 3", len(svc.Records()))
-	}
-	// 重复追加同一条记录应去重
-	svc.appendFeedRecord(panel.FileView{
-		Time: "11:00:00", Date: "2026-11-13", Name: "new.txt", Size: 30,
-	})
-	if len(svc.Records()) != 3 {
-		t.Fatalf("重复追加应去重，实际条数 = %d", len(svc.Records()))
-	}
-
-	// 立即落盘并验证磁盘文件
-	svc.FlushFeed()
-	onDisk := loadFeed(feedFile)
-	if len(onDisk) != 3 {
-		t.Fatalf("FlushFeed 落盘后条数 = %d，期望 3", len(onDisk))
-	}
-
-	// SaveFeed 覆写测试
-	customList := []panel.FileView{
-		{Name: "custom1.txt", Size: 1},
-		{Name: "custom2.txt", Size: 2},
-	}
-	if err := svc.SaveFeed(customList); err != nil {
-		t.Fatalf("SaveFeed: %v", err)
-	}
-	if len(svc.Records()) != 2 {
-		t.Fatalf("SaveFeed 后 Records() 条数 = %d，期望 2", len(svc.Records()))
-	}
-	onDisk2 := loadFeed(feedFile)
-	if len(onDisk2) != 2 || onDisk2[0].Name != "custom1.txt" {
-		t.Fatalf("磁盘文件被 SaveFeed 覆写验证失败: %+v", onDisk2)
-	}
-
-	// ClearFeed 清空测试
-	if err := svc.ClearFeed(); err != nil {
 		t.Fatalf("ClearFeed: %v", err)
 	}
-	if len(svc.Records()) != 0 {
-		t.Fatalf("ClearFeed 后 Records() 应为空，实际 %d", len(svc.Records()))
+	if hidden != 1 {
+		t.Fatalf("ClearFeed 隐藏条数 = %d，期望 1", hidden)
 	}
-	if len(bus.Files()) != 0 {
-		t.Fatalf("ClearFeed 后 bus.Files() 应已被清空，实际 %d", len(bus.Files()))
+	if got := len(svc.Records()); got != 0 {
+		t.Fatalf("清屏后时间线应为空，实际 %d 条", got)
 	}
-	onDiskEmpty := loadFeed(feedFile)
-	if len(onDiskEmpty) != 0 {
-		t.Fatalf("ClearFeed 后磁盘应为空记录，实际 %d", len(onDiskEmpty))
+	if got := len(bus.Files()); got != 0 {
+		t.Fatalf("清屏后总线缓存应清空，实际 %d 条", got)
+	}
+
+	// 关键语义：消息没有被删除，搜索仍然找得到
+	got, err := svc.SearchMessages("季度", 0)
+	if err != nil {
+		t.Fatalf("SearchMessages: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "旧消息.txt" {
+		t.Fatalf("清屏后仍应能搜到历史消息: %+v", got)
+	}
+	if n, _ := svc.msgDB.Count(); n != 1 {
+		t.Fatalf("清屏后库里应仍有 1 条消息，实际 %d", n)
+	}
+
+	// 清屏之后到达的新消息要重新出现在时间线上
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().Add(time.Second).UnixMilli(), Name: "新消息.txt"})
+	if got := len(svc.Records()); got != 1 {
+		t.Fatalf("清屏后新消息应出现在时间线，实际 %d 条", got)
+	}
+	if got := svc.Records()[0].Name; got != "新消息.txt" {
+		t.Fatalf("时间线里的应是新消息，实际 %q", got)
+	}
+}
+
+func TestBaselineSurvivesRestart(t *testing.T) {
+	svc, _ := newMessageTestService(t)
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli(), Name: "a.txt"})
+	if _, err := svc.ClearFeed(); err != nil {
+		t.Fatalf("ClearFeed: %v", err)
+	}
+	cfgPath, cfg := svc.cfgPath, svc.cfg
+	svc.Close()
+
+	svc2 := NewService(newFakeCore(), cfg, cfgPath, panel.NewBus())
+	defer svc2.Close()
+	if got := len(svc2.Records()); got != 0 {
+		t.Fatalf("重启后清屏基线应仍生效，实际时间线 %d 条", got)
+	}
+	if got, err := svc2.SearchMessages("a.txt", 0); err != nil || len(got) != 1 {
+		t.Fatalf("重启后历史消息仍应可搜索: %+v (err=%v)", got, err)
+	}
+}
+
+func TestSetRecordFavSyncsTimelineAndStore(t *testing.T) {
+	svc, _ := newMessageTestService(t)
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli(), Name: "a.txt"})
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli() + 1, Name: "b.txt"})
+	id := svc.Records()[0].ID
+
+	total, err := svc.SetRecordFav(id, true)
+	if err != nil {
+		t.Fatalf("SetRecordFav: %v", err)
+	}
+	if total != 1 {
+		t.Fatalf("收藏总数 = %d，期望 1", total)
+	}
+	// 时间线窗口里的记录也要带上收藏标记
+	if !svc.Records()[0].Fav {
+		t.Fatal("时间线窗口里的记录应同步 fav=true")
+	}
+	favs, err := svc.Favorites()
+	if err != nil {
+		t.Fatalf("Favorites: %v", err)
+	}
+	if len(favs) != 1 || favs[0].ID != id {
+		t.Fatalf("Favorites() 内容不符: %+v", favs)
+	}
+
+	// 清屏后收藏仍然在（不受基线影响）
+	if _, err := svc.ClearFeed(); err != nil {
+		t.Fatalf("ClearFeed: %v", err)
+	}
+	if favs, _ := svc.Favorites(); len(favs) != 1 {
+		t.Fatalf("清屏后收藏应保留，实际 %d 条", len(favs))
+	}
+
+	// 取消收藏
+	total, err = svc.SetRecordFav(id, false)
+	if err != nil {
+		t.Fatalf("SetRecordFav(false): %v", err)
+	}
+	if total != 0 {
+		t.Fatalf("取消收藏后总数 = %d，期望 0", total)
+	}
+}
+
+func TestSetRecordFavUnknownID(t *testing.T) {
+	svc, _ := newMessageTestService(t)
+	if _, err := svc.SetRecordFav("msg_not_exist", true); err == nil {
+		t.Fatal("收藏不存在的消息应报错")
+	}
+}
+
+func TestSearchMessagesFields(t *testing.T) {
+	svc, _ := newMessageTestService(t)
+	now := time.Now().UnixMilli()
+	svc.appendFeedRecord(panel.FileView{
+		TS: now, Date: "2026-11-30", Time: "10:00:00", In: true, Peer: "Alice",
+		Name: "季度报告.docx", Detail: `D:\接收\季度报告.docx`, Status: "成功",
+	})
+	svc.appendFeedRecord(panel.FileView{
+		TS: now + 1, Date: "2026-11-30", Time: "10:00:01", Peer: "Bob",
+		Name: "截图.png", Detail: `C:\照片\截图.png`, Text: false,
+	})
+
+	cases := []struct {
+		q    string
+		want int
+	}{
+		{"季度", 1},
+		{"alice", 1},      // 节点名大小写不敏感
+		{"截图", 1},         // 文件名
+		{"2026-11-30", 2}, // 日期
+		{"没有的东西", 0},
+	}
+	for _, c := range cases {
+		got, err := svc.SearchMessages(c.q, 0)
+		if err != nil {
+			t.Fatalf("SearchMessages(%q): %v", c.q, err)
+		}
+		if len(got) != c.want {
+			t.Errorf("搜索 %q 得到 %d 条，期望 %d", c.q, len(got), c.want)
+		}
+	}
+
+	// 空关键字不当作搜索
+	if got, err := svc.SearchMessages("   ", 0); err != nil || len(got) != 0 {
+		t.Fatalf("空关键字应返回空结果: %+v (err=%v)", got, err)
+	}
+}
+
+func TestWindowCapsRecords(t *testing.T) {
+	svc, _ := newMessageTestService(t)
+	// 直接走 windowAppend，避免往库里写 400 条拖慢测试
+	for i := 0; i < maxFeedRecords+20; i++ {
+		svc.windowAppend(panel.FileView{
+			TS:   time.Now().UnixMilli() + int64(i),
+			Name: "f" + string(rune('a'+i%26)) + ".txt",
+			Size: int64(i),
+		})
+	}
+	if got := len(svc.Records()); got != maxFeedRecords {
+		t.Fatalf("时间线窗口 = %d 条，期望 %d", got, maxFeedRecords)
+	}
+	// 保留的必须是最新的那批
+	if last := svc.Records()[maxFeedRecords-1]; last.Size != int64(maxFeedRecords+19) {
+		t.Fatalf("窗口尾部记录 Size = %d，期望 %d", last.Size, maxFeedRecords+19)
+	}
+}
+
+func TestLegacyJSONMigration(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatalf("config.Default: %v", err)
+	}
+	cfg.Path = filepath.Join(dir, "config.json")
+
+	// 预置旧版 JSON 文件：feed 两条，收藏一条（且收藏记录只在 favorites.json 里带 fav 字段）
+	feed := []panel.FileView{
+		{ID: "msg_a", Date: "2026-11-13", Time: "09:00:00", Name: "a.txt", Size: 1},
+		{ID: "msg_b", Date: "2026-11-13", Time: "09:01:00", Name: "b.txt", Size: 2},
+	}
+	favs := []panel.FileView{
+		{ID: "msg_a", Date: "2026-11-13", Time: "09:00:00", Name: "a.txt", Size: 1, Fav: true},
+		{ID: "msg_c", Date: "2026-11-13", Time: "09:02:00", Name: "c.txt", Size: 3, Fav: true},
+	}
+	writeJSON(t, legacyFilePath(cfg.Path, legacyFeedName), feed)
+	writeJSON(t, legacyFilePath(cfg.Path, legacyFavName), favs)
+
+	bus := panel.NewBus()
+	svc := NewService(newFakeCore(), cfg, cfg.Path, bus)
+	defer svc.Close()
+
+	// feed.json 的 2 条 + 仅存在于 favorites.json 的 1 条，全部入库
+	if n, _ := svc.msgDB.Count(); n != 3 {
+		t.Fatalf("迁移后消息条数 = %d，期望 3", n)
+	}
+	// 被收藏的两条带 fav 标记
+	favList, err := svc.Favorites()
+	if err != nil {
+		t.Fatalf("Favorites: %v", err)
+	}
+	if len(favList) != 2 {
+		t.Fatalf("迁移后收藏 = %d 条，期望 2", len(favList))
+	}
+	// 时间线上 feed.json 的两条都在；msg_c 也来自收藏文件，一并可见
+	if got := len(svc.Records()); got != 3 {
+		t.Fatalf("迁移后时间线 = %d 条，期望 3", got)
+	}
+
+	// 旧文件已改名备份，避免重复导入
+	for _, p := range []string{
+		legacyFilePath(cfg.Path, legacyFeedName),
+		legacyFilePath(cfg.Path, legacyFavName),
+	} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("旧文件 %s 应已被改名", filepath.Base(p))
+		}
+		if _, err := os.Stat(p + ".bak"); err != nil {
+			t.Errorf("旧文件的备份 %s.bak 不存在: %v", filepath.Base(p), err)
+		}
+	}
+}
+
+func TestCorruptLegacyJSONIsIgnored(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatalf("config.Default: %v", err)
+	}
+	cfg.Path = filepath.Join(dir, "config.json")
+	path := legacyFilePath(cfg.Path, legacyFeedName)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("invalid json{{{"), 0o600); err != nil {
+		t.Fatalf("写入损坏文件: %v", err)
+	}
+
+	svc := NewService(newFakeCore(), cfg, cfg.Path, panel.NewBus())
+	defer svc.Close()
+	if got := len(svc.Records()); got != 0 {
+		t.Fatalf("损坏的旧文件应被跳过，时间线 %d 条", got)
+	}
+	// 迁移失败时不改名，留给下次启动重试
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("迁移失败时旧文件应保持原样: %v", err)
+	}
+}
+
+func TestHistoryStats(t *testing.T) {
+	svc, _ := newMessageTestService(t)
+	if st := svc.History(); st.Total != 0 || st.Favorites != 0 {
+		t.Fatalf("空库的 History 应为全 0: %+v", st)
+	}
+
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli(), Name: "a.txt"})
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli() + 1, Name: "b.txt"})
+	if _, err := svc.SetRecordFav(svc.Records()[0].ID, true); err != nil {
+		t.Fatalf("SetRecordFav: %v", err)
+	}
+	hidden, err := svc.ClearFeed()
+	if err != nil || hidden != 2 {
+		t.Fatalf("ClearFeed = %d, %v", hidden, err)
+	}
+
+	st := svc.History()
+	// 关键语义：清屏只隐藏、不删消息，所以 Total 不变；收藏仍计入
+	if st.Total != 2 {
+		t.Fatalf("清屏后 Total 应仍为 2（不删消息），实际 %d", st.Total)
+	}
+	if st.Favorites != 1 {
+		t.Fatalf("清屏后 Favorites 应为 1，实际 %d", st.Favorites)
+	}
+}
+
+func TestBusRecordsAreImportedIntoStore(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatalf("config.Default: %v", err)
+	}
+	cfg.Path = filepath.Join(dir, "config.json")
+
+	bus := panel.NewBus()
+	ts := time.Date(2026, 11, 30, 10, 0, 0, 0, time.Local)
+	bus.AddFile(record.File{Time: ts, Name: "live.txt", Size: 20, In: true})
+
+	svc := NewService(newFakeCore(), cfg, cfg.Path, bus)
+	defer svc.Close()
+
+	recs := svc.Records()
+	if len(recs) != 1 || recs[0].Name != "live.txt" {
+		t.Fatalf("启动前收到的总线记录应进时间线: %+v", recs)
+	}
+	if recs[0].TS != ts.UnixMilli() {
+		t.Fatalf("总线记录 TS = %d，期望 %d", recs[0].TS, ts.UnixMilli())
+	}
+	if n, _ := svc.msgDB.Count(); n != 1 {
+		t.Fatalf("总线记录应已入库，实际 %d 条", n)
+	}
+}
+
+func TestStoreUnavailableDegradesToMemory(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatalf("config.Default: %v", err)
+	}
+	cfg.Path = filepath.Join(dir, "config.json")
+	svc := NewService(newFakeCore(), cfg, cfg.Path, panel.NewBus())
+	defer svc.Close()
+
+	// 模拟消息库不可用：进程内仍要能收发与展示
+	_ = svc.msgDB.Close()
+	svc.msgDB = nil
+
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli(), Name: "mem.txt"})
+	if got := len(svc.Records()); got != 1 {
+		t.Fatalf("库不可用时仍应维护内存时间线，实际 %d 条", got)
+	}
+	if _, err := svc.SearchMessages("mem", 0); err == nil {
+		t.Fatal("库不可用时应返回明确错误（前端据此提示）")
+	}
+	if _, err := svc.Favorites(); err == nil {
+		t.Fatal("库不可用时 Favorites 应返回错误")
+	}
+}
+
+func writeJSON(t *testing.T, path string, v any) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
 	}
 }

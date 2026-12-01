@@ -185,7 +185,7 @@ func Run(opts RunOptions) error {
 		quitOnce.Do(func() {
 			quitting.Store(true)
 			ctl.Stop()
-			svc.FlushFeed()
+			svc.Close() // 消息是即时入库的，这里只需要释放数据库连接
 			cancel()
 			wailsApp.Quit()
 		})
@@ -198,7 +198,6 @@ func Run(opts RunOptions) error {
 		}
 		log.Printf("窗口关闭：收进托盘，同步继续在后台运行")
 		ctl.Flush()
-		svc.FlushFeed()
 		win.Hide()
 		e.Cancel()
 	})

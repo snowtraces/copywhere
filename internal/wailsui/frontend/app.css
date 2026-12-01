@@ -763,6 +763,8 @@ body.dragging-file .composer-box { border-color: var(--accent); box-shadow: inse
 .cfg-group.about .kv { display: grid; grid-template-columns: 104px 1fr; gap: 6px 12px; margin: 0; font-size: 11.5px; }
 .cfg-group.about dt { color: var(--dim); }
 .cfg-group.about dd { margin: 0; overflow-wrap: anywhere; user-select: text; color: var(--text-2); }
+
+/* ---------- 数据（消息库） ---------- */
 .sheet-foot {
   display: flex; align-items: center; gap: 10px; padding: 10px 16px;
   border-top: 1px solid var(--border); background: var(--bg-soft);
@@ -1131,12 +1133,42 @@ html[data-ui-mode="mini"] .toast { max-width: calc(100vw - 24px); font-size: 11p
   color: var(--accent); font-weight: 600;
 }
 
+/* ---------- 消息搜索 ---------- */
+.msg-search {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  height: 24px; padding: 0 6px; box-sizing: border-box;
+  border: 1px solid var(--border-dim); background: var(--bg);
+  transition: border-color .12s linear, background-color .12s linear;
+}
+.msg-search:hover { border-color: var(--border-lit); }
+.msg-search:focus-within { border-color: var(--accent); background: var(--panel); }
+.msg-search .ic { width: 12px; height: 12px; color: var(--faint); }
+.msg-search:focus-within .ic { color: var(--accent); }
+.msg-search input {
+  width: 148px; min-width: 0; border: 0; background: transparent; color: var(--text);
+  font-family: inherit; font-size: 11.5px; line-height: 1.5; padding: 0; outline: none;
+}
+.msg-search input::placeholder { color: var(--faint); }
+.msg-search-x {
+  display: inline-grid; place-items: center; width: 15px; height: 15px; padding: 0;
+  border: 0; background: transparent; color: var(--faint); cursor: pointer;
+}
+.msg-search-x[hidden] { display: none; }
+.msg-search-x:hover { color: var(--accent); }
+.msg-search-x .ic { width: 10px; height: 10px; color: inherit; }
+/* 搜索命中关键字的高亮 */
+mark.hl {
+  background: var(--accent-weak); color: var(--accent);
+  outline: 1px solid var(--accent-weak); padding: 0 1px;
+}
+
 
 @media (max-width: 1180px) {
   .dock { width: 276px; }
   .brand .ver { display: none; }
   .chips .chip .dim { display: none; }
   .field { grid-template-columns: 128px minmax(0, 1fr); }
+  .msg-search input { width: 110px; }
 }
 @media (max-width: 1020px) {
   .dock { width: 250px; padding: 12px; }

@@ -39,6 +39,7 @@ const (
 // 导出供其它前端（Wails 桌面窗口）复用同一份记录视图，避免两套字段定义漂移。
 type FileView struct {
 	ID     string `json:"id"`
+	TS     int64  `json:"ts"` // 绝对时间（Unix 毫秒）：消息库排序与清屏基线按它比较
 	Time   string `json:"time"`
 	Date   string `json:"date"` // 日期（2006-01-02），供前端做日期分组
 	In     bool   `json:"in"`
@@ -181,6 +182,7 @@ func (b *Bus) publishLocked(ev Event, targets map[chan Event]struct{}) {
 
 func fileToJSON(r record.File) FileView {
 	fv := FileView{
+		TS:     r.Time.UnixMilli(),
 		Time:   r.Time.Format("15:04:05"),
 		Date:   r.Time.Format("2006-01-02"),
 		In:     r.In,

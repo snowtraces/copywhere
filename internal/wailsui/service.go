@@ -28,6 +28,7 @@ import (
 	"copywhere/internal/config"
 	"copywhere/internal/discovery"
 	"copywhere/internal/panel"
+	"copywhere/internal/store"
 )
 
 // maxImagePreview 是图片缩略图的上限：超过则回退成普通文件卡片，
@@ -173,17 +174,14 @@ type Service struct {
 	uiMu sync.RWMutex
 	ui   uiControl
 
-	feedMu        sync.Mutex
-	feed          []panel.FileView
-	feedKeys      map[string]struct{}
-	feedPath      string
-	feedSaveTimer *time.Timer
-	feedDirty     bool
+	feedMu   sync.Mutex
+	feed     []panel.FileView // 时间线窗口：ts 晚于清屏基线、最多 maxFeedRecords 条
+	feedKeys map[string]struct{}
+	baseline int64 // 清屏基线（Unix 毫秒）：早于等于它的消息不上时间线，但仍在库里
 
-	favMu   sync.Mutex
-	favPath string
-	favs    []panel.FileView
-	favKeys map[string]struct{}
+	// msgDB 是消息与收藏的 SQLite 存储。打开失败时为 nil，此时退化成
+	// 「只在内存里维护本次运行的消息」，不影响其它功能。
+	msgDB *store.Store
 }
 
 // NewService 创建绑定服务。core/cfg/bus 必须非 nil。
@@ -191,50 +189,75 @@ func NewService(core Core, cfg *config.Config, cfgPath string, bus *panel.Bus) *
 	if cfgPath == "" && cfg != nil {
 		cfgPath = cfg.Path
 	}
-	fPath := feedFilePath(cfgPath)
-	initialFeed := loadFeed(fPath)
-
-	favP := favoritesFilePath(cfgPath)
-	initialFavs := loadFavorites(favP)
-	favKeys := make(map[string]struct{}, len(initialFavs))
-	for _, r := range initialFavs {
-		favKeys[feedRecordKey(r)] = struct{}{}
-	}
-
-	feedKeys := make(map[string]struct{}, len(initialFeed))
-	for i, r := range initialFeed {
-		k := feedRecordKey(r)
-		feedKeys[k] = struct{}{}
-		if _, ok := favKeys[k]; ok {
-			initialFeed[i].Fav = true
-		}
-	}
-	if bus != nil {
-		for _, r := range bus.Files() {
-			k := feedRecordKey(r)
-			if _, ok := feedKeys[k]; !ok {
-				feedKeys[k] = struct{}{}
-				if _, ok := favKeys[k]; ok {
-					r.Fav = true
-				}
-				initialFeed = append(initialFeed, r)
-			}
-		}
-	}
-	initialFeed = sanitizeFeed(initialFeed)
-
-	return &Service{
+	svc := &Service{
 		core:     core,
 		cfg:      cfg,
 		cfgPath:  cfgPath,
 		bus:      bus,
 		started:  time.Now(),
-		feedPath: fPath,
-		feed:     initialFeed,
-		feedKeys: feedKeys,
-		favPath:  favP,
-		favs:     initialFavs,
-		favKeys:  favKeys,
+		feedKeys: make(map[string]struct{}),
+	}
+	svc.openMessageStore()
+
+	// 补齐「服务创建前已经收到」的记录：先入库，再并入当前时间线窗口。
+	if bus != nil {
+		for _, r := range bus.Files() {
+			panel.EnsureRecordID(&r)
+			if r.TS == 0 {
+				r.TS = deriveTS(r)
+			}
+			if svc.msgDB != nil {
+				if _, err := svc.msgDB.Insert(viewToStore(r)); err != nil {
+					log.Printf("启动时补写消息失败: %v", err)
+				}
+			}
+			// 早于清屏基线的（例如清屏后重启前收到过系统时间的记录）只入库不上时间线，
+			// 与 appendFeedRecord 的口径保持一致。
+			if r.TS != 0 && r.TS <= svc.baseline {
+				continue
+			}
+			svc.windowAppend(r)
+		}
+	}
+	return svc
+}
+
+// openMessageStore 打开消息数据库并载入时间线窗口。
+func (s *Service) openMessageStore() {
+	dbPath := messagesFilePath(s.cfgPath)
+	st, err := store.Open(dbPath)
+	if err != nil {
+		log.Printf("打开消息库 %s 失败（本次运行不持久化消息）: %v", dbPath, err)
+		return
+	}
+	s.msgDB = st
+	migrateLegacyMessages(st, s.cfgPath)
+
+	base, err := st.Baseline()
+	if err != nil {
+		log.Printf("读取清屏基线失败（按未清屏处理）: %v", err)
+	}
+	s.baseline = base
+	window, err := st.Recent(base, maxFeedRecords)
+	if err != nil {
+		log.Printf("载入消息时间线失败: %v", err)
+		return
+	}
+	for _, m := range window {
+		s.windowAppend(storeToView(m))
+	}
+}
+
+// Close 释放消息库（退出时调用；写入是即时的，没有待落盘缓冲）。
+func (s *Service) Close() {
+	s.feedMu.Lock()
+	db := s.msgDB
+	s.msgDB = nil
+	s.feedMu.Unlock()
+	if db != nil {
+		if err := db.Close(); err != nil {
+			log.Printf("关闭消息库失败: %v", err)
+		}
 	}
 }
 
@@ -395,7 +418,8 @@ func (s *Service) Peers() []Peer {
 	return out
 }
 
-// Records 返回时间线记录（旧 → 新，来自 feed.json 持久化与当前运行事件）。
+// Records 返回当前时间线窗口（旧 → 新）：晚于清屏基线、最多 maxFeedRecords 条。
+// 「清屏」只是推进基线，更早的消息仍在消息库里，可通过 SearchMessages 检索。
 func (s *Service) Records() []panel.FileView {
 	s.feedMu.Lock()
 	defer s.feedMu.Unlock()
@@ -404,14 +428,16 @@ func (s *Service) Records() []panel.FileView {
 	return out
 }
 
-func (s *Service) appendFeedRecord(fv panel.FileView) {
+// windowAppend 把一条记录并入内存窗口（已存在则忽略，超出上限丢最旧的）。
+// 内部自己加锁，调用方不要持有 feedMu。
+func (s *Service) windowAppend(fv panel.FileView) {
+	panel.EnsureRecordID(&fv)
 	s.feedMu.Lock()
 	defer s.feedMu.Unlock()
-	k := feedRecordKey(fv)
-	if _, ok := s.feedKeys[k]; ok {
+	if _, ok := s.feedKeys[fv.ID]; ok {
 		return
 	}
-	s.feedKeys[k] = struct{}{}
+	s.feedKeys[fv.ID] = struct{}{}
 	s.feed = append(s.feed, fv)
 	if len(s.feed) > maxFeedRecords {
 		drop := s.feed[:len(s.feed)-maxFeedRecords]
@@ -420,113 +446,154 @@ func (s *Service) appendFeedRecord(fv panel.FileView) {
 			delete(s.feedKeys, feedRecordKey(d))
 		}
 	}
-	s.scheduleSaveFeedLocked()
 }
 
-func (s *Service) scheduleSaveFeedLocked() {
-	s.feedDirty = true
-	if s.feedSaveTimer != nil {
-		s.feedSaveTimer.Stop()
+// appendFeedRecord 把一条新消息写入消息库，并在符合基线时并入时间线窗口。
+func (s *Service) appendFeedRecord(fv panel.FileView) {
+	panel.EnsureRecordID(&fv)
+	if fv.TS == 0 {
+		fv.TS = deriveTS(fv)
 	}
-	s.feedSaveTimer = time.AfterFunc(feedSaveDelay, func() {
-		s.feedMu.Lock()
-		defer s.feedMu.Unlock()
-		s.feedSaveTimer = nil
-		if !s.feedDirty {
-			return
-		}
-		s.feedDirty = false
-		if err := saveFeed(s.feedPath, s.feed); err != nil {
-			log.Printf("保存传输动态失败: %v", err)
-		}
-	})
-}
-
-// FlushFeed 立即把当前传输动态落盘（退出或窗口关闭时调用）。
-func (s *Service) FlushFeed() {
 	s.feedMu.Lock()
-	defer s.feedMu.Unlock()
-	if s.feedSaveTimer != nil {
-		s.feedSaveTimer.Stop()
-		s.feedSaveTimer = nil
-	}
-	if s.feedDirty {
-		s.feedDirty = false
-		if err := saveFeed(s.feedPath, s.feed); err != nil {
-			log.Printf("立即落盘传输动态失败: %v", err)
+	db := s.msgDB
+	baseline := s.baseline
+	s.feedMu.Unlock()
+
+	if db != nil {
+		if _, err := db.Insert(viewToStore(fv)); err != nil {
+			log.Printf("消息写入数据库失败: %v", err)
 		}
 	}
+	// 早于清屏基线的消息只入库、不上时间线（清屏后才到达的记录一定晚于基线）。
+	if fv.TS != 0 && fv.TS <= baseline {
+		return
+	}
+	s.windowAppend(fv)
 }
 
-// SaveFeed 保存传输记录列表到 ~/.copywhere/feed.json。
-func (s *Service) SaveFeed(records []panel.FileView) error {
+// SearchMessages 在全部历史消息里搜索关键字（名称/正文/节点/路径/状态/日期）。
+//
+// 搜索是「全库」语义：已清屏藏起来的消息依然能搜到——这正是清屏不删消息的意义。
+// limit <= 0 时使用默认条数；结果按时间升序返回，与时间线渲染顺序一致。
+func (s *Service) SearchMessages(query string, limit int) ([]panel.FileView, error) {
 	s.feedMu.Lock()
-	defer s.feedMu.Unlock()
-	if s.feedSaveTimer != nil {
-		s.feedSaveTimer.Stop()
-		s.feedSaveTimer = nil
+	db := s.msgDB
+	s.feedMu.Unlock()
+	if db == nil {
+		return nil, errors.New("消息库不可用，无法搜索历史消息")
 	}
-	s.feed = sanitizeFeed(records)
-	s.feedKeys = make(map[string]struct{}, len(s.feed))
+	list, err := db.Search(query, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]panel.FileView, len(list))
+	for i, m := range list {
+		out[i] = storeToView(m)
+	}
+	return out, nil
+}
+
+// ClearFeed 清屏：只把「加载基线」推进到当前时刻，不删除任何消息。
+//
+// 返回值是被本次清屏从时间线上隐藏的条数（用于前端提示），库内消息、收藏
+// 与历史搜索能力都不受影响。
+func (s *Service) ClearFeed() (int, error) {
+	s.feedMu.Lock()
+	hidden := len(s.feed)
+	now := time.Now().UnixMilli()
+	// 基线至少要比当前窗口里最新一条更晚，避免同一毫秒内的记录清不掉。
 	for _, r := range s.feed {
-		s.feedKeys[feedRecordKey(r)] = struct{}{}
+		if r.TS >= now {
+			now = r.TS + 1
+		}
 	}
-	s.feedDirty = false
-	return saveFeed(s.feedPath, s.feed)
-}
-
-// ClearFeed 清空传输记录（~/.copywhere/feed.json 与内存）。
-func (s *Service) ClearFeed() error {
-	s.feedMu.Lock()
-	defer s.feedMu.Unlock()
-	if s.feedSaveTimer != nil {
-		s.feedSaveTimer.Stop()
-		s.feedSaveTimer = nil
-	}
+	s.baseline = now
 	s.feed = nil
 	s.feedKeys = make(map[string]struct{})
-	s.feedDirty = false
+	db := s.msgDB
+	s.feedMu.Unlock()
+
 	if s.bus != nil {
 		s.bus.ClearFiles()
 	}
-	return saveFeed(s.feedPath, nil)
-}
-
-// Favorites 返回已收藏的消息列表（独立保存在 ~/.copywhere/favorites.json）。
-func (s *Service) Favorites() []panel.FileView {
-	s.favMu.Lock()
-	defer s.favMu.Unlock()
-	out := make([]panel.FileView, len(s.favs))
-	copy(out, s.favs)
-	return out
-}
-
-// SaveFavorites 将收藏列表持久化到 ~/.copywhere/favorites.json，并同步 feed 中对应记录的 Fav 标记。
-func (s *Service) SaveFavorites(records []panel.FileView) error {
-	s.favMu.Lock()
-	defer s.favMu.Unlock()
-
-	clean := make([]panel.FileView, 0, len(records))
-	favKeys := make(map[string]struct{}, len(records))
-	for _, r := range records {
-		panel.EnsureRecordID(&r)
-		r.Fav = true
-		clean = append(clean, r)
-		favKeys[feedRecordKey(r)] = struct{}{}
+	if db != nil {
+		if err := db.SetBaseline(now); err != nil {
+			return hidden, err
+		}
 	}
-	s.favs = clean
-	s.favKeys = favKeys
+	return hidden, nil
+}
 
-	// 同步 feed 内存中对应记录的 Fav 标记，并触发 feed.json 落盘
+// Favorites 返回全部收藏消息（按时间升序）。收藏不受清屏基线影响。
+func (s *Service) Favorites() ([]panel.FileView, error) {
 	s.feedMu.Lock()
-	for i, r := range s.feed {
-		_, ok := favKeys[feedRecordKey(r)]
-		s.feed[i].Fav = ok
+	db := s.msgDB
+	s.feedMu.Unlock()
+	if db == nil {
+		return nil, errors.New("消息库不可用，无法读取收藏")
 	}
-	s.scheduleSaveFeedLocked()
+	list, err := db.Favorites()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]panel.FileView, len(list))
+	for i, m := range list {
+		out[i] = storeToView(m)
+	}
+	return out, nil
+}
+
+// SetRecordFav 收藏 / 取消收藏一条消息，返回操作后的收藏总数。
+// 收藏状态存在消息库的 fav 列，不再单独维护一份 favorites.json。
+func (s *Service) SetRecordFav(id string, fav bool) (int, error) {
+	s.feedMu.Lock()
+	db := s.msgDB
+	s.feedMu.Unlock()
+	if db == nil {
+		return 0, errors.New("消息库不可用，无法收藏")
+	}
+	if err := db.SetFav(id, fav); err != nil {
+		return 0, err
+	}
+	// 时间线窗口里的同一条记录也要同步标记，避免下次重绘时星标回退。
+	s.feedMu.Lock()
+	for i := range s.feed {
+		if s.feed[i].ID == id {
+			s.feed[i].Fav = fav
+		}
+	}
 	s.feedMu.Unlock()
 
-	return saveFavorites(s.favPath, s.favs)
+	favs, err := db.Favorites()
+	if err != nil {
+		return 0, err
+	}
+	return len(favs), nil
+}
+
+// HistoryStats 是消息库的计数快照。
+// 前端用它区分"从来没有消息"和"清屏了但历史还在"这两种空时间线。
+type HistoryStats struct {
+	Total     int `json:"total"`     // 库里保留的消息总数（含已清屏隐藏的）
+	Favorites int `json:"favorites"` // 收藏条数
+}
+
+// History 返回消息库计数快照。
+func (s *Service) History() HistoryStats {
+	s.feedMu.Lock()
+	db := s.msgDB
+	st := HistoryStats{}
+	s.feedMu.Unlock()
+	if db == nil {
+		return st
+	}
+	if n, err := db.Count(); err == nil {
+		st.Total = n
+	}
+	if favs, err := db.Favorites(); err == nil {
+		st.Favorites = len(favs)
+	}
+	return st
 }
 
 // Logs 返回缓存的运行日志。
@@ -573,11 +640,12 @@ func (s *Service) Settings() Settings {
 
 // Info 是「关于」区块需要的静态信息。
 type Info struct {
-	Version    string `json:"version"`
-	ConfigPath string `json:"configPath"`
-	ReceiveDir string `json:"receiveDir"`
-	ExePath    string `json:"exePath"`
-	PanelMode  string `json:"panelMode"`
+	Version      string `json:"version"`
+	ConfigPath   string `json:"configPath"`
+	ReceiveDir   string `json:"receiveDir"`
+	ExePath      string `json:"exePath"`
+	PanelMode    string `json:"panelMode"`
+	MessagesPath string `json:"messagesPath"`
 }
 
 // Info 返回关于信息。
@@ -587,11 +655,12 @@ func (s *Service) Info() Info {
 	dir := s.cfg.ReceiveDir
 	s.mu.Unlock()
 	return Info{
-		Version:    appcore.Version,
-		ConfigPath: s.cfgPath,
-		ReceiveDir: dir,
-		ExePath:    exe,
-		PanelMode:  "Wails v3（WebView2 独立窗口）",
+		Version:      appcore.Version,
+		ConfigPath:   s.cfgPath,
+		ReceiveDir:   dir,
+		ExePath:      exe,
+		PanelMode:    "Wails v3（WebView2 独立窗口）",
+		MessagesPath: describeStorePath(s.cfgPath),
 	}
 }
 

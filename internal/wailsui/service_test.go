@@ -235,7 +235,11 @@ func newTestService(t *testing.T) (*Service, *fakeCore, *config.Config) {
 		t.Fatalf("创建接收目录: %v", err)
 	}
 	core := newFakeCore()
-	return NewService(core, cfg, cfg.Path, panel.NewBus()), core, cfg
+	svc := NewService(core, cfg, cfg.Path, panel.NewBus())
+	// 消息库（SQLite）打开的是 tempdir 里的真实文件：不关掉的话
+	// Windows 上 t.TempDir 的清理会因为句柄占用而失败。
+	t.Cleanup(svc.Close)
+	return svc, core, cfg
 }
 
 func TestStateAndPeersView(t *testing.T) {
@@ -660,7 +664,12 @@ func TestBindingFQNIsStable(t *testing.T) {
 	if fqn != "copywhere/internal/wailsui.Service" {
 		t.Fatalf("绑定服务 FQN = %q，前端常量需要同步修改", fqn)
 	}
-	for _, m := range []string{"State", "Peers", "Records", "SendText", "SendFiles", "PasteFiles", "SaveSettings", "SetKVMNeighbor", "CopyText", "SaveFeed", "ClearFeed"} {
+	for _, m := range []string{
+		"State", "Peers", "Records", "SendText", "SendFiles", "PasteFiles", "SaveSettings",
+		"SetKVMNeighbor", "CopyText", "ClearFeed",
+		// 消息库（SQLite）相关的绑定：收藏与搜索都走库
+		"SearchMessages", "Favorites", "SetRecordFav",
+	} {
 		if _, ok := ptr.MethodByName(m); !ok {
 			t.Fatalf("绑定方法 %s 缺失", m)
 		}
