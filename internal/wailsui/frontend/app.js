@@ -1430,6 +1430,64 @@ function renderTimeline(bottom = false) {
   }
   if (stick) scrollToBottom();
   else if (delta) timeline.scrollTop = top;
+  updateTimelineDateWatermark();
+}
+
+let timelineWatermarkDate = "";
+
+// formatWatermarkParts 把 2026-12-01 拆成台历单页需要的四块内容。
+function formatWatermarkParts(date) {
+  const match = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(date || "");
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const week = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][new Date(year, month - 1, day).getDay()] || "";
+  return {
+    year: String(year),
+    month: String(month).padStart(2, "0"),
+    day: String(day).padStart(2, "0"),
+    week,
+  };
+}
+
+function updateTimelineDateWatermark() {
+  const watermark = $("timelineDateWatermark");
+  const page = watermark?.querySelector(".cal-page");
+  const { entries, offsets } = feedViewport;
+  if (!watermark || !page || !entries.length) {
+    if (watermark) watermark.hidden = true;
+    timelineWatermarkDate = "";
+    return;
+  }
+
+  const timeline = $("timeline");
+  // offsets are measured from the feed window's start, below the timeline's top padding.
+  const bottom = Math.max(0, timeline.scrollTop + timeline.clientHeight - 32);
+  let index = Math.min(entries.length - 1, entryAt(bottom, offsets));
+  while (index >= 0 && !entries[index]?.record) index--;
+  const date = index >= 0 ? entries[index].record.date : "";
+  const parts = formatWatermarkParts(date);
+  if (!parts) {
+    watermark.hidden = true;
+    timelineWatermarkDate = "";
+    return;
+  }
+
+  watermark.hidden = false;
+  if (date === timelineWatermarkDate) return;
+  const previousDate = timelineWatermarkDate;
+  timelineWatermarkDate = date;
+  page.querySelector(".cal-year").textContent = parts.year;
+  page.querySelector(".cal-month").textContent = parts.month;
+  page.querySelector(".cal-day").textContent = parts.day;
+  page.querySelector(".cal-week").textContent = parts.week;
+  page.classList.remove("flip-up", "flip-down");
+  if (previousDate) {
+    const direction = date.localeCompare(previousDate) >= 0 ? "flip-up" : "flip-down";
+    void page.offsetWidth;
+    page.classList.add(direction);
+  }
 }
 
 function recordRow(r) {

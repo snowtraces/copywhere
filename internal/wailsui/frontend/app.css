@@ -412,7 +412,81 @@ button:focus:not(:focus-visible) { outline: none; }
   flex: 1; display: flex; flex-direction: column; gap: 12px;
   overflow-y: auto; overflow-anchor: none; padding: 16px 8px 16px; position: relative; min-height: 0;
 }
+.timeline-date-watermark {
+  position: sticky; z-index: 0; top: 50%; align-self: center; height: 0; width: 0;
+  pointer-events: none; overflow: visible;
+}
+.timeline-date-watermark[hidden] { display: none; }
+
+/* 台历单页：页面底色保持极淡并使用主题面板色，不做背景模糊，
+   让消息背景透出来，水印在浅色/深色主题下都不会喧宾夺主。 */
+.cal-page {
+  position: absolute; left: 50%; top: 0; transform: translate(-50%, -50%);
+  width: 138px; padding: 0 10px 5px;
+  display: grid; justify-items: center; gap: 0;
+  border: 1px solid color-mix(in srgb, var(--text) 20%, transparent);
+  background: color-mix(in srgb, var(--panel) 6%, transparent); box-shadow: none;
+  color: color-mix(in srgb, var(--text) 38%, transparent);
+  font-variant-numeric: tabular-nums;
+  transform-style: preserve-3d; backface-visibility: hidden;
+}
+/* 页脚“撕页”堆叠：两条错位细线，越往下越淡 */
+.cal-page::before,
+.cal-page::after {
+  content: ""; position: absolute; left: 7px; right: 7px; height: 1px;
+  background: color-mix(in srgb, var(--text) 18%, transparent);
+}
+.cal-page::before { bottom: -4px; }
+.cal-page::after { bottom: -8px; left: 14px; right: 14px; opacity: .65; }
+
+/* 装订环露出页面上沿，给水印一个清楚的台历轮廓。 */
+.cal-binding {
+  height: 7px; display: flex; justify-content: center; align-items: flex-start; gap: 24px;
+}
+.cal-binding i {
+  width: 7px; height: 9px; margin-top: -5px;
+  border: 1px solid color-mix(in srgb, var(--text) 30%, transparent);
+  border-bottom: 0; border-radius: 5px 5px 0 0;
+}
+
+/* 年月头：居中小字和细下划线。 */
+.cal-head {
+  display: flex; align-items: baseline; justify-content: center; gap: 2px;
+  width: 100%; padding: 3px 0 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--text) 20%, transparent);
+  font-size: 10px; letter-spacing: .08em;
+}
+.cal-unit { opacity: .72; }
+
+/* 日号保留主层级，但收小字号、降低对比度，避免压过消息。 */
+.cal-day {
+  font-size: 38px; font-weight: 600; line-height: 1.12;
+  letter-spacing: 0; padding: 4px 0 3px;
+  color: color-mix(in srgb, var(--text) 40%, transparent);
+}
+
+/* 星期脚：细上划线 */
+.cal-foot {
+  display: flex; justify-content: center; width: 100%; padding: 5px 0 2px;
+  border-top: 1px solid color-mix(in srgb, var(--text) 20%, transparent);
+  font-size: 9.5px; letter-spacing: .16em;
+}
+
+.cal-page.flip-up { animation: date-flip-up .38s cubic-bezier(.2,.7,.25,1); }
+.cal-page.flip-down { animation: date-flip-down .38s cubic-bezier(.2,.7,.25,1); }
+@keyframes date-flip-up {
+  from { opacity: 0; transform: translate(-50%, -50%) rotateX(-72deg); }
+  to { opacity: 1; transform: translate(-50%, -50%) rotateX(0); }
+}
+@keyframes date-flip-down {
+  from { opacity: 0; transform: translate(-50%, -50%) rotateX(72deg); }
+  to { opacity: 1; transform: translate(-50%, -50%) rotateX(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cal-page.flip-up, .cal-page.flip-down { animation-duration: .01ms; }
+}
 .feed-window[hidden] { display: none; }
+.feed-window { position: relative; z-index: 1; }
 .feed-entry { display: flex; flex-direction: column; padding-bottom: 12px; }
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
