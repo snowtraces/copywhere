@@ -49,6 +49,12 @@ func messagesFilePath(cfgPath string) string {
 	return filepath.Join(dataDir(cfgPath), messagesFileName)
 }
 
+// favoritesFilePath 返回旧版收藏记录文件路径。
+// 收藏状态本身已进消息库；这里只用于推导收藏区目录（favorite-files）与旧数据迁移。
+func favoritesFilePath(cfgPath string) string {
+	return filepath.Join(dataDir(cfgPath), legacyFavName)
+}
+
 // legacyFilePath 返回旧版 JSON 文件路径（仅用于迁移）。
 func legacyFilePath(cfgPath, name string) string {
 	return filepath.Join(dataDir(cfgPath), name)
@@ -61,38 +67,40 @@ func viewToStore(r panel.FileView) store.Message {
 		r.TS = deriveTS(r)
 	}
 	return store.Message{
-		ID:     r.ID,
-		TS:     r.TS,
-		Date:   r.Date,
-		Time:   r.Time,
-		In:     r.In,
-		Peer:   r.Peer,
-		Name:   r.Name,
-		Size:   r.Size,
-		Status: r.Status,
-		Detail: truncateRunes(r.Detail, maxFeedDetailLen),
-		Path:   r.Path,
-		Text:   r.Text,
-		Fav:    r.Fav,
+		ID:           r.ID,
+		TS:           r.TS,
+		Date:         r.Date,
+		Time:         r.Time,
+		In:           r.In,
+		Peer:         r.Peer,
+		Name:         r.Name,
+		Size:         r.Size,
+		Status:       r.Status,
+		Detail:       truncateRunes(r.Detail, maxFeedDetailLen),
+		Path:         r.Path,
+		Text:         r.Text,
+		Fav:          r.Fav,
+		FavoritePath: r.FavoritePath,
 	}
 }
 
 // storeToView 把数据库记录转换成前端视图。
 func storeToView(m store.Message) panel.FileView {
 	fv := panel.FileView{
-		ID:     m.ID,
-		TS:     m.TS,
-		Time:   m.Time,
-		Date:   m.Date,
-		In:     m.In,
-		Peer:   m.Peer,
-		Name:   m.Name,
-		Size:   m.Size,
-		Status: m.Status,
-		Detail: truncateRunes(m.Detail, maxFeedDetailLen),
-		Path:   m.Path,
-		Text:   m.Text,
-		Fav:    m.Fav,
+		ID:           m.ID,
+		TS:           m.TS,
+		Time:         m.Time,
+		Date:         m.Date,
+		In:           m.In,
+		Peer:         m.Peer,
+		Name:         m.Name,
+		Size:         m.Size,
+		Status:       m.Status,
+		Detail:       truncateRunes(m.Detail, maxFeedDetailLen),
+		Path:         m.Path,
+		Text:         m.Text,
+		Fav:          m.Fav,
+		FavoritePath: m.FavoritePath,
 	}
 	panel.EnsureRecordID(&fv)
 	return fv

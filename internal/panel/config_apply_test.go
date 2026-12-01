@@ -145,7 +145,9 @@ func TestApplyConfigSavesAndHotApplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	if onDisk.NodeName != "NEW-NODE" || onDisk.MaxAutoCopyMB != 5 || onDisk.KVMSpeedPct != 120 {
-		t.Fatalf("落盘配置不符: %+v", onDisk)
+		// Config 含 sync.Mutex（LayoutMu），不能整份 %+v 打印（会复制锁，vet 报错）
+		t.Fatalf("落盘配置不符: nodeName=%q maxAutoCopyMB=%d kvmSpeedPct=%d",
+			onDisk.NodeName, onDisk.MaxAutoCopyMB, onDisk.KVMSpeedPct)
 	}
 }
 

@@ -234,8 +234,8 @@ func TestFavoritesSurviveBaseline(t *testing.T) {
 		t.Fatalf("Insert: %v", err)
 	}
 
-	if err := st.SetFav("a", true); err != nil {
-		t.Fatalf("SetFav: %v", err)
+	if err := st.SetFavorite("a", ""); err != nil {
+		t.Fatalf("SetFavorite: %v", err)
 	}
 	// 清屏：时间线里都不显示了，但收藏必须留着
 	if err := st.SetBaseline(99); err != nil {
@@ -250,16 +250,16 @@ func TestFavoritesSurviveBaseline(t *testing.T) {
 	}
 
 	// 取消收藏
-	if err := st.SetFav("a", false); err != nil {
-		t.Fatalf("SetFav(false): %v", err)
+	if err := st.ClearFavorite("a"); err != nil {
+		t.Fatalf("ClearFavorite: %v", err)
 	}
 	if favs, _ := st.Favorites(); len(favs) != 0 {
 		t.Fatalf("取消收藏后应为空: %+v", favs)
 	}
 
 	// 对不存在的消息操作应报错
-	if err := st.SetFav("nope", true); err == nil {
-		t.Fatal("对不存在的消息 SetFav 应报错")
+	if err := st.SetFavorite("nope", ""); err == nil {
+		t.Fatal("对不存在的消息 SetFavorite 应报错")
 	}
 }
 
@@ -294,8 +294,8 @@ func TestNoCapacityLimit(t *testing.T) {
 	}
 	// 收藏也不设上限
 	for _, i := range []int{0, 100, total - 1} {
-		if err := st.SetFav(list[i].ID, true); err != nil {
-			t.Fatalf("SetFav: %v", err)
+		if err := st.SetFavorite(list[i].ID, ""); err != nil {
+			t.Fatalf("SetFavorite: %v", err)
 		}
 	}
 	if favs, _ := st.Favorites(); len(favs) != 3 {

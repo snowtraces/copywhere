@@ -30,7 +30,7 @@ const (
 	// MaxDetailRunes 是单条消息正文保留的最大字符数（与旧 feed.json 的裁剪口径一致）。
 	MaxDetailRunes = 2000
 	// schemaVersion 记录表结构版本，供后续升级迁移使用。
-	schemaVersion = 1
+	schemaVersion = 2
 	// DefaultSearchLimit 是搜索默认返回条数。
 	DefaultSearchLimit = 200
 	// maxSearchLimit 是搜索返回条数硬上限。
@@ -55,6 +55,8 @@ type Message struct {
 	Path   string `json:"path"`
 	Text   bool   `json:"text"`
 	Fav    bool   `json:"fav"`
+	// FavoritePath 是收藏副本（收藏区文件）的绝对路径；文本记录或未收藏时为空。
+	FavoritePath string `json:"favoritePath,omitempty"`
 }
 
 const schemaSQL = `
@@ -72,7 +74,8 @@ CREATE TABLE IF NOT EXISTS messages (
     path     TEXT    NOT NULL DEFAULT '',
     text     INTEGER NOT NULL DEFAULT 0,
     fav      INTEGER NOT NULL DEFAULT 0,
-    fav_at   INTEGER NOT NULL DEFAULT 0
+    fav_at   INTEGER NOT NULL DEFAULT 0,
+    favorite_path TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_messages_ts  ON messages(ts);
 CREATE INDEX IF NOT EXISTS idx_messages_fav ON messages(fav, ts);
@@ -117,7 +120,13 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: 初始化表结构失败: %w", err)
 	}
-	if _, err := db.Exec(`INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)`,
+	// 老库升级：v1 没有 favorite_path 列（收藏副本路径），补上。
+	if err := ensureColumn(db, "messages", "favorite_path", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(`INSERT INTO meta(key, value) VALUES(?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
 		"schema_version", fmt.Sprint(schemaVersion)); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: 写入表结构版本失败: %w", err)
@@ -127,6 +136,31 @@ func Open(path string) (*Store, error) {
 		abs = path
 	}
 	return &Store{db: db, path: abs}, nil
+}
+
+// ensureColumn 给已存在的表补列（老库升级用）；列已存在时什么都不做。
+func ensureColumn(db *sql.DB, table, column, decl string) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return fmt.Errorf("store: 读取表结构失败: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return fmt.Errorf("store: 读取表结构失败: %w", err)
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store: 读取表结构失败: %w", err)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, decl)); err != nil {
+		return fmt.Errorf("store: 升级表结构失败: %w", err)
+	}
+	return nil
 }
 
 // dsn 组装 modernc.org/sqlite 的连接串（WAL + 忙等 + 普通同步）。
@@ -166,11 +200,11 @@ func (s *Store) Insert(m Message) (bool, error) {
 
 func (s *Store) insertLocked(m Message) (bool, error) {
 	res, err := s.db.Exec(`INSERT OR IGNORE INTO messages
-        (id, ts, date, time, inbound, peer, name, size, status, detail, path, text, fav, fav_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, ts, date, time, inbound, peer, name, size, status, detail, path, text, fav, fav_at, favorite_path)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.ID, m.TS, m.Date, m.Time, boolInt(m.In), m.Peer, m.Name, m.Size, m.Status,
 		truncateRunes(m.Detail, MaxDetailRunes), m.Path, boolInt(m.Text), boolInt(m.Fav),
-		favAt(m.Fav))
+		favAt(m.Fav), m.FavoritePath)
 	if err != nil {
 		return false, fmt.Errorf("store: 写入消息失败: %w", err)
 	}
@@ -194,8 +228,8 @@ func (s *Store) UpsertMany(list []Message) (int, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO messages
-        (id, ts, date, time, inbound, peer, name, size, status, detail, path, text, fav, fav_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        (id, ts, date, time, inbound, peer, name, size, status, detail, path, text, fav, fav_at, favorite_path)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return 0, fmt.Errorf("store: 准备写入语句失败: %w", err)
 	}
@@ -207,7 +241,7 @@ func (s *Store) UpsertMany(list []Message) (int, error) {
 		}
 		res, err := stmt.Exec(m.ID, m.TS, m.Date, m.Time, boolInt(m.In), m.Peer, m.Name,
 			m.Size, m.Status, truncateRunes(m.Detail, MaxDetailRunes), m.Path,
-			boolInt(m.Text), boolInt(m.Fav), favAt(m.Fav))
+			boolInt(m.Text), boolInt(m.Fav), favAt(m.Fav), m.FavoritePath)
 		if err != nil {
 			return inserted, fmt.Errorf("store: 迁移写入消息失败: %w", err)
 		}
@@ -222,7 +256,7 @@ func (s *Store) UpsertMany(list []Message) (int, error) {
 }
 
 // messageColumns 是所有读取语句共用的列顺序，必须与 scanMessages 对齐。
-const messageColumns = `id, ts, date, time, inbound, peer, name, size, status, detail, path, text, fav`
+const messageColumns = `id, ts, date, time, inbound, peer, name, size, status, detail, path, text, fav, favorite_path`
 
 // Recent 返回 ts > sinceTS 的消息（按时间升序）。
 // limit <= 0 表示不限条数——库里不设容量上限，调用方要多少给多少。
@@ -285,8 +319,9 @@ func (s *Store) Favorites() ([]Message, error) {
         WHERE fav = 1 ORDER BY ts ASC`, nil, false)
 }
 
-// SetFav 设置或取消一条消息的收藏状态。
-func (s *Store) SetFav(id string, fav bool) error {
+// SetFavorite 标记收藏并记录收藏副本（收藏区文件）的路径。
+// favoritePath 为空表示文本记录或还没复制出副本（后续由 migrate 补齐）。
+func (s *Store) SetFavorite(id, favoritePath string) error {
 	if strings.TrimSpace(id) == "" {
 		return errors.New("store: 消息 id 为空")
 	}
@@ -295,13 +330,45 @@ func (s *Store) SetFav(id string, fav bool) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(`UPDATE messages SET fav = ?, fav_at = ? WHERE id = ?`,
-		boolInt(fav), favAt(fav), id)
+	res, err := s.db.Exec(`UPDATE messages SET fav = 1, fav_at = ?, favorite_path = ? WHERE id = ?`,
+		favAt(true), favoritePath, id)
 	if err != nil {
 		return fmt.Errorf("store: 更新收藏状态失败: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return fmt.Errorf("store: 消息不存在: %s", id)
+	}
+	return nil
+}
+
+// ClearFavorite 取消收藏并清掉收藏副本路径（副本文件由调用方删除）。
+func (s *Store) ClearFavorite(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return errors.New("store: 消息 id 为空")
+	}
+	if s == nil || s.db == nil {
+		return errors.New("store: 未初始化")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.db.Exec(`UPDATE messages SET fav = 0, fav_at = 0, favorite_path = '' WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("store: 取消收藏失败: %w", err)
+	}
+	return nil
+}
+
+// UpdateFavoritePath 只更新收藏副本路径（给历史收藏补副本时用）。
+func (s *Store) UpdateFavoritePath(id, favoritePath string) error {
+	if strings.TrimSpace(id) == "" {
+		return errors.New("store: 消息 id 为空")
+	}
+	if s == nil || s.db == nil {
+		return errors.New("store: 未初始化")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.db.Exec(`UPDATE messages SET favorite_path = ? WHERE id = ?`, favoritePath, id); err != nil {
+		return fmt.Errorf("store: 更新收藏副本路径失败: %w", err)
 	}
 	return nil
 }
@@ -383,7 +450,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 			fav     int
 		)
 		if err := rows.Scan(&m.ID, &m.TS, &m.Date, &m.Time, &inbound, &m.Peer, &m.Name,
-			&m.Size, &m.Status, &m.Detail, &m.Path, &text, &fav); err != nil {
+			&m.Size, &m.Status, &m.Detail, &m.Path, &text, &fav, &m.FavoritePath); err != nil {
 			return nil, fmt.Errorf("store: 解析消息失败: %w", err)
 		}
 		m.In = inbound != 0

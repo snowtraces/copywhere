@@ -507,7 +507,8 @@ func TestSaveSettings(t *testing.T) {
 		t.Fatalf("解析落盘配置: %v", err)
 	}
 	if onDisk.NodeName != "NEW-NAME" || onDisk.MaxAutoCopyMB != 5 {
-		t.Fatalf("落盘配置不符: %+v", onDisk)
+		// Config 含 sync.Mutex（LayoutMu），不能整份 %+v 打印（会复制锁，vet 报错）
+		t.Fatalf("落盘配置不符: nodeName=%q maxAutoCopyMB=%d", onDisk.NodeName, onDisk.MaxAutoCopyMB)
 	}
 }
 
@@ -518,6 +519,12 @@ func TestSetKVMNeighbor(t *testing.T) {
 	}
 	if cfg.KVMLeft != "LEFT-PC" {
 		t.Fatalf("KVMLeft = %q", cfg.KVMLeft)
+	}
+	if err := s.SetKVMNeighbor("right", "LEFT-PC"); err != nil {
+		t.Fatalf("切换到右邻: %v", err)
+	}
+	if st := s.State(); st.KVMLeft != "" || st.KVMRight != "LEFT-PC" {
+		t.Fatalf("节点只应占用右侧，实际左邻 %q，右邻 %q", st.KVMLeft, st.KVMRight)
 	}
 	if err := s.SetKVMNeighbor("up", "x"); err == nil {
 		t.Fatal("未知位置应报错")
@@ -668,7 +675,7 @@ func TestBindingFQNIsStable(t *testing.T) {
 		"State", "Peers", "Records", "SendText", "SendFiles", "PasteFiles", "SaveSettings",
 		"SetKVMNeighbor", "CopyText", "ClearFeed",
 		// 消息库（SQLite）相关的绑定：收藏与搜索都走库
-		"SearchMessages", "Favorites", "SetRecordFav",
+		"SearchMessages", "Favorites", "SetFavorite", "ReceiveData", "FavoriteData", "CleanReceiveData", "CleanFavoriteData",
 	} {
 		if _, ok := ptr.MethodByName(m); !ok {
 			t.Fatalf("绑定方法 %s 缺失", m)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -182,18 +183,23 @@ func TestBaselineSurvivesRestart(t *testing.T) {
 	}
 }
 
-func TestSetRecordFavSyncsTimelineAndStore(t *testing.T) {
+func TestSetFavoriteSyncsTimelineAndStore(t *testing.T) {
 	svc, _ := newMessageTestService(t)
-	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli(), Name: "a.txt"})
-	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli() + 1, Name: "b.txt"})
-	id := svc.Records()[0].ID
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli(), Name: "a", Text: true, Detail: "a"})
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli() + 1, Name: "b", Text: true, Detail: "b"})
+	rec := svc.Records()[0]
+	id := rec.ID
 
-	total, err := svc.SetRecordFav(id, true)
+	saved, err := svc.SetFavorite(rec, true)
 	if err != nil {
-		t.Fatalf("SetRecordFav: %v", err)
+		t.Fatalf("SetFavorite: %v", err)
 	}
-	if total != 1 {
-		t.Fatalf("收藏总数 = %d，期望 1", total)
+	if !saved.Fav {
+		t.Fatal("SetFavorite 应返回 fav=true 的记录")
+	}
+	// 文本/无本地文件的记录没有副本：这里 a.txt 不存在，必然没有 favoritePath
+	if saved.FavoritePath != "" && !strings.HasPrefix(saved.FavoritePath, svc.favoriteDir()) {
+		t.Fatalf("收藏副本路径不在收藏区: %q", saved.FavoritePath)
 	}
 	// 时间线窗口里的记录也要带上收藏标记
 	if !svc.Records()[0].Fav {
@@ -207,6 +213,14 @@ func TestSetRecordFavSyncsTimelineAndStore(t *testing.T) {
 		t.Fatalf("Favorites() 内容不符: %+v", favs)
 	}
 
+	// 重复收藏：幂等，不会多一条
+	if _, err := svc.SetFavorite(rec, true); err != nil {
+		t.Fatalf("重复 SetFavorite: %v", err)
+	}
+	if favs, _ := svc.Favorites(); len(favs) != 1 {
+		t.Fatalf("重复收藏后应仍为 1 条，实际 %d", len(favs))
+	}
+
 	// 清屏后收藏仍然在（不受基线影响）
 	if _, err := svc.ClearFeed(); err != nil {
 		t.Fatalf("ClearFeed: %v", err)
@@ -216,19 +230,77 @@ func TestSetRecordFavSyncsTimelineAndStore(t *testing.T) {
 	}
 
 	// 取消收藏
-	total, err = svc.SetRecordFav(id, false)
+	cancelled, err := svc.SetFavorite(rec, false)
 	if err != nil {
-		t.Fatalf("SetRecordFav(false): %v", err)
+		t.Fatalf("SetFavorite(false): %v", err)
 	}
-	if total != 0 {
-		t.Fatalf("取消收藏后总数 = %d，期望 0", total)
+	if cancelled.Fav || cancelled.FavoritePath != "" {
+		t.Fatalf("取消收藏应清空 fav/favoritePath: %+v", cancelled)
+	}
+	if favs, _ := svc.Favorites(); len(favs) != 0 {
+		t.Fatalf("取消收藏后应为空，实际 %d 条", len(favs))
 	}
 }
 
-func TestSetRecordFavUnknownID(t *testing.T) {
+func TestSetFavoriteCopiesFile(t *testing.T) {
+	svc, _, cfg := newTestService(t)
+	source := filepath.Join(t.TempDir(), "报告.txt")
+	if err := os.WriteFile(source, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("写源文件: %v", err)
+	}
+	rec := panel.FileView{
+		TS: time.Now().UnixMilli(), Date: "2026-12-01", Time: "10:00:00",
+		In: true, Peer: "Alice", Name: "报告.txt", Size: 5, Path: source,
+	}
+	svc.appendFeedRecord(rec)
+	saved, err := svc.SetFavorite(svc.Records()[0], true)
+	if err != nil {
+		t.Fatalf("SetFavorite: %v", err)
+	}
+	if saved.FavoritePath == "" {
+		t.Fatal("文件消息收藏后应生成收藏副本")
+	}
+	if !strings.HasPrefix(saved.FavoritePath, svc.favoriteDir()) {
+		t.Fatalf("收藏副本应在收藏区目录内: %q", saved.FavoritePath)
+	}
+	data, err := os.ReadFile(saved.FavoritePath)
+	if err != nil || string(data) != "hello" {
+		t.Fatalf("收藏副本内容不符: %q, %v", data, err)
+	}
+	// 原文件删掉后副本仍在（收藏区的作用）
+	if err := os.Remove(source); err != nil {
+		t.Fatalf("删除源文件: %v", err)
+	}
+	if _, err := os.Stat(saved.FavoritePath); err != nil {
+		t.Fatalf("原文件删除后收藏副本应保留: %v", err)
+	}
+
+	// 取消收藏删掉副本
+	if _, err := svc.SetFavorite(saved, false); err != nil {
+		t.Fatalf("SetFavorite(false): %v", err)
+	}
+	if _, err := os.Stat(saved.FavoritePath); !os.IsNotExist(err) {
+		t.Fatalf("取消收藏应删除副本: %v", err)
+	}
+	_ = cfg
+}
+
+func TestSetFavoriteUnknownIDInsertsRecord(t *testing.T) {
+	// 收藏一条库里还没有的记录（旧数据/旧 localStorage）：先入库再收藏，不应报错。
 	svc, _ := newMessageTestService(t)
-	if _, err := svc.SetRecordFav("msg_not_exist", true); err == nil {
-		t.Fatal("收藏不存在的消息应报错")
+	rec := panel.FileView{
+		TS: time.Now().UnixMilli(), Date: "2026-12-01", Time: "11:00:00",
+		In: false, Peer: "Bob", Name: "旧记录", Text: true, Detail: "旧记录",
+	}
+	saved, err := svc.SetFavorite(rec, true)
+	if err != nil {
+		t.Fatalf("SetFavorite: %v", err)
+	}
+	if !saved.Fav {
+		t.Fatal("应返回 fav=true")
+	}
+	if favs, _ := svc.Favorites(); len(favs) != 1 {
+		t.Fatalf("收藏应写入库，实际 %d 条", len(favs))
 	}
 }
 
@@ -376,10 +448,10 @@ func TestHistoryStats(t *testing.T) {
 		t.Fatalf("空库的 History 应为全 0: %+v", st)
 	}
 
-	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli(), Name: "a.txt"})
-	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli() + 1, Name: "b.txt"})
-	if _, err := svc.SetRecordFav(svc.Records()[0].ID, true); err != nil {
-		t.Fatalf("SetRecordFav: %v", err)
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli(), Name: "a", Text: true, Detail: "a"})
+	svc.appendFeedRecord(panel.FileView{TS: time.Now().UnixMilli() + 1, Name: "b", Text: true, Detail: "b"})
+	if _, err := svc.SetFavorite(svc.Records()[0], true); err != nil {
+		t.Fatalf("SetFavorite: %v", err)
 	}
 	hidden, err := svc.ClearFeed()
 	if err != nil || hidden != 2 {

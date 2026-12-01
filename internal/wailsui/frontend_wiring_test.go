@@ -46,14 +46,13 @@ func TestFrontendWiring(t *testing.T) {
 
 	// 这些函数分布在启动、时间线、日志抽屉与输入框交互的关键路径上。
 	critical := []string{
-		"loadState", "loadPeers", "loadRecords", "loadFavorites", "loadHistory",
-		"loadLogs", "loadPendingPair", "loadUiState",
+		"loadState", "loadPeers", "loadRecords", "loadHistory", "loadLogs", "loadPendingPair", "loadUiState",
 		"applyState", "renderSub", "renderPeers", "addRecord", "renderLayout",
 		"bindStaticUI", "bindWailsEvents", "toast",
-		// 消息库（SQLite）视图层：归一化 / 全量重绘 / 空态 / 搜索
-		"normalizeRecord", "feedRows", "renderFeed", "applyEmptyStates", "clearRows",
-		"rememberFeedEmptyCopy",
+		"slimFav", "normalizeRecord",
+		// 消息搜索（全库检索 + 命中高亮）
 		"onSearchInput", "runSearch", "exitSearch", "clearSearch", "hlHTML", "nameHTML",
+		"rememberFeedEmptyCopy",
 		"pickFiles", "pasteFilesFromClipboard", "sendText",
 		"boot", "renderLogs", "updateLogBadge", "openLogs", "closeLogs", "togglePause",
 		"applyUiState", "renderMini", "renderMiniPeers", "renderMiniFeed", "renderMiniXfers",
@@ -62,8 +61,10 @@ func TestFrontendWiring(t *testing.T) {
 		"sendMiniText", "handleComposerPaste", "hideWindow",
 		"isTextRecord", "recordPath", "previewImage", "copyRecordText",
 		"miniTextBubble", "miniImageBubble", "miniFileBubble",
-		"starSvg", "updateRecordRowFav", "updateMiniRowFav", "toggleRecordFav", "syncFavList",
-		"setFeedFilter", "updateFavBadges", "updateMiniFavBtn", "toggleMiniFavFilter",
+		"starSvg", "updateFavoriteView", "toggleRecordFav", "refreshFavoriteFlags",
+		"applyFeedFilter", "renderTimeline", "setFeedFilter", "updateFavBadges", "updateMiniFavBtn", "toggleMiniFavFilter",
+		// 数据（本地文件管理：接收目录 / 收藏区）
+		"openFeedData", "closeFeedData", "refreshFeedData", "renderFeedData", "updateFeedDataSelection",
 		"renderDiscovery", "toggleDiscoverable", "startScan", "readDisc", "remainingSec", "syncDiscTicker",
 	}
 	for _, name := range critical {

@@ -80,31 +80,35 @@ try {
 <div class="main-row">
   <aside class="dock" aria-label="设备坞">
     <div class="dock-scroll">
-      <div class="dock-cap"><span class="cap-idx">01</span>本机</div>
-      <div class="dev-card self">
-        <div class="head">
-          <div class="avatar" id="selfAvatar">?</div>
-          <div class="who">
-            <div class="nm"><span class="nm-txt" id="dockSelfName">—</span><span class="tag ok" id="dockSelfTag">本机</span></div>
-            <div class="sub" id="dockSelfIP">—</div>
+      <section class="dock-section" aria-labelledby="dockSelfHeading">
+        <h2 class="dock-cap" id="dockSelfHeading"><span class="cap-idx" aria-hidden="true">01</span>本机</h2>
+        <div class="dev-card self">
+          <div class="head">
+            <div class="avatar" id="selfAvatar" aria-hidden="true">?</div>
+            <div class="who">
+              <div class="nm"><span class="nm-txt" id="dockSelfName">—</span></div>
+              <div class="sub" id="dockSelfIP">—</div>
+            </div>
           </div>
+          <dl class="self-meta" id="dockSelfMeta"></dl>
         </div>
-        <div class="self-meta" id="dockSelfMeta"></div>
-      </div>
+      </section>
 
-      <div class="dock-cap"><span class="cap-idx">02</span>在线节点</div>
-      <!-- 蓝牙式发现：被连接方点「可被发现」开 30s 广播窗口，主动方点「搜索节点」 -->
-      <div class="disc-bar">
-        <button class="chipbtn" id="btnDiscoverable" title="让附近的 copywhere 在窗口期内搜索到本机（默认 30 秒）">可被发现</button>
-        <button class="chipbtn accent" id="btnScan" title="搜索窗口期内点过「可被发现」的设备">搜索节点</button>
-      </div>
-      <div class="disc-hint" id="discHint" hidden></div>
-      <div id="peerList" class="peer-list"></div>
-      <div class="dock-empty" id="peerEmpty" hidden>
-        <span class="empty-bracket">[ ]</span>
-        暂无在线节点<br>
-        点「可被发现」让对端搜到你，<br>或点「搜索节点」找已开启可被发现的设备
-      </div>
+      <section class="dock-section" aria-labelledby="dockPeersHeading">
+        <h2 class="dock-cap" id="dockPeersHeading"><span class="cap-idx" aria-hidden="true">02</span>在线节点</h2>
+        <!-- 蓝牙式发现：被连接方点「可被发现」开 30s 广播窗口，主动方点「搜索节点」 -->
+        <div class="disc-bar">
+          <button class="chipbtn" id="btnDiscoverable" title="让附近的 copywhere 在窗口期内搜索到本机（默认 30 秒）">可被发现</button>
+          <button class="chipbtn accent" id="btnScan" title="搜索窗口期内点过「可被发现」的设备">搜索节点</button>
+        </div>
+        <div class="disc-hint" id="discHint" hidden></div>
+        <div id="peerList" class="peer-list"></div>
+        <div class="dock-empty" id="peerEmpty" hidden>
+          <span class="empty-bracket" aria-hidden="true">[ ]</span>
+          暂无在线节点<br>
+          点「可被发现」让对端搜到你，<br>或点「搜索节点」找已开启可被发现的设备
+        </div>
+      </section>
     </div>
 
     <div class="dock-foot">
@@ -130,14 +134,17 @@ try {
       <div class="seg feed-filter" id="feedFilterSeg" role="tablist" aria-label="消息过滤">
         <button class="active" id="filterAll" role="tab" aria-selected="true" data-filter="all">全部</button>
         <button id="filterFav" role="tab" aria-selected="false" data-filter="fav">
-          <svg class="ic" viewBox="0 0 24 24" style="width:12px;height:12px;display:inline-block;vertical-align:-1px;margin-right:2px"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" fill="currentColor"/></svg>收藏
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" fill="currentColor"/></svg>收藏
           <span class="badge" id="favBadge" hidden>0</span>
         </button>
       </div>
-      <button class="chipbtn" id="btnClearFeed" title="清屏：只把时间线清到当前时刻，消息不删除，仍可用搜索找到">清屏</button>
+      <div class="seg feed-actions" role="group" aria-label="同步工作台操作">
+        <button id="btnClearFeed" title="清空本窗口显示与本地历史，保留收藏">清屏</button>
+        <button id="btnFeedData" aria-haspopup="dialog" title="管理本地接收文件和收藏文件">数据</button>
+      </div>
     </div>
 
-    <div class="timeline" id="timeline" aria-live="polite">
+    <div class="timeline" id="timeline" role="region" aria-label="传输消息" tabindex="0">
       <div class="feed-empty" id="feedEmpty">
         <div class="fe-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="M3 12h5l2-5 4 10 2-5h5"/></svg>
@@ -145,7 +152,7 @@ try {
         <p class="fe-title">还没有传输记录</p>
         <p class="fe-hint">复制文本 / 截图 / 文件（Ctrl+C）会自动同步到所有在线节点；<br>
         超过阈值或已暂停时，可在下方输入框 Ctrl+V 手动投送，也可以把文件拖进本窗口。</p>
-        <p class="fe-keys"><kbd>Ctrl</kbd>+<kbd>K</kbd> 聚焦输入 <span class="sep"></span> <kbd>Ctrl</kbd>+<kbd>F</kbd> 搜索消息 <span class="sep"></span> <kbd>Ctrl</kbd>+<kbd>L</kbd> 运行日志</p>
+        <p class="fe-keys"><kbd>Ctrl</kbd>+<kbd>K</kbd> 聚焦输入 <span class="sep"></span> <kbd>Ctrl</kbd>+<kbd>L</kbd> 运行日志</p>
       </div>
       <div class="feed-empty" id="favEmpty" hidden>
         <div class="fe-mark" aria-hidden="true">
@@ -162,7 +169,12 @@ try {
         <p class="fe-hint">搜索范围是本地消息库里的全部历史消息（包括已清屏隐藏的）；<br>
         换个关键词试试，或点搜索框右侧的 × 退出搜索。</p>
       </div>
+      <div class="feed-window" id="feedWindow" hidden>
+        <div id="feedBefore" aria-hidden="true"></div>
+        <div id="feedAfter" aria-hidden="true"></div>
+      </div>
     </div>
+    <span class="sr-only" id="feedAnnouncement" role="status"></span>
 
     <div class="xfer-strip" id="xferStrip" aria-live="polite"></div>
 
@@ -452,6 +464,50 @@ try {
   </section>
 </div>
 
+<div class="modal-backdrop" id="feedDataBackdrop" hidden>
+  <section class="modal feed-data" role="dialog" aria-modal="true" aria-labelledby="feedDataTitle">
+    <header class="feed-data-head">
+      <h2 id="feedDataTitle">本地数据管理</h2>
+      <button class="iconbtn" id="btnCloseFeedData" title="关闭" aria-label="关闭">
+        <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </header>
+    <div class="feed-data-overview">
+      <div class="seg" role="group" aria-label="数据区域">
+        <button type="button" data-data-area="receive" aria-pressed="true">接收目录</button>
+        <button type="button" data-data-area="favorite" aria-pressed="false">收藏区</button>
+      </div>
+      <dl class="feed-summary" id="feedSummary"></dl>
+      <p class="feed-data-dir" id="feedDataDir"></p>
+    </div>
+    <div class="feed-data-controls">
+      <label for="feedDataMinSize">文件大小</label>
+      <select id="feedDataMinSize">
+        <option value="0">全部文件</option>
+        <option value="10">≥ 10 MB</option>
+        <option value="50">≥ 50 MB</option>
+        <option value="100">≥ 100 MB</option>
+        <option value="500">≥ 500 MB</option>
+        <option value="1024">≥ 1 GB</option>
+      </select>
+      <label class="feed-data-select-all"><input type="checkbox" id="feedDataSelectAll" disabled>全选当前结果</label>
+      <span class="grow"></span>
+      <button class="btn" id="btnRefreshFeedData">刷新</button>
+    </div>
+    <div class="feed-data-list" role="region" aria-label="本地文件明细" tabindex="0">
+      <table aria-label="文件（最近修改在前）" id="feedDataTable" hidden>
+        <thead><tr><th aria-label="选择"></th><th>文件路径</th><th>大小</th><th>修改时间</th></tr></thead>
+        <tbody id="feedDataRows"></tbody>
+      </table>
+      <p class="modal-text" id="feedDataStatus" role="status"></p>
+    </div>
+    <div class="modal-acts feed-data-foot">
+      <span id="feedDataMatches" role="status"></span>
+      <button class="btn danger" id="btnCleanFeedData" disabled>删除选中文件</button>
+    </div>
+  </section>
+</div>
+
 <!-- 确认框 -->
 <div class="modal-backdrop" id="confirmBackdrop" hidden>
   <section class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
@@ -479,4 +535,3 @@ try {
 <script type="module" src="/app.js"></script>
 </body>
 </html>
-

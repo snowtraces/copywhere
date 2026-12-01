@@ -130,6 +130,8 @@ type App struct {
 
 	kvmMu     sync.Mutex         // 保护 kvmSvc / kvmCancel 的热启停
 	kvmCancel context.CancelFunc // KVM 服务子 context（停用时取消以关闭监听）
+	kvmPushMu sync.Mutex
+	kvmPushes map[string]chan struct{} // 每个对端按提交顺序收到布局修改
 
 	pendingMu sync.Mutex
 	pending   []pendingEntry
@@ -362,6 +364,15 @@ func Start(ctx context.Context, cfg *config.Config, opts Options) (*App, error) 
 		log.SetOutput(w) // 日志进入桌面窗口事件流（并落盘）
 	} else {
 		log.SetOutput(os.Stdout) // 纯日志模式
+	}
+	// 旧版本可能把同一节点同时保存在两侧。保留左邻，发现对端后补发旧右邻的撤销。
+	if cfg.KVMLeft != "" && cfg.KVMLeft == cfg.KVMRight {
+		duplicate := cfg.KVMRight
+		cfg.KVMRight = ""
+		if err := cfg.Save(a.cfgPath()); err != nil {
+			log.Printf("保存修正后的跨屏布局失败: %v", err)
+		}
+		go a.syncLegacyKVMLayout(runCtx, duplicate)
 	}
 
 	go func() {
@@ -988,6 +999,8 @@ func (a *App) PendingPair() (id, name string, ok bool) {
 // 无旧布局可对照（仅推送当前设置）；窗口保存布局请用 SyncKVMFrom，
 // 以便邻居被取消或换人时同步通知旧邻居解除。
 func (a *App) SyncKVM() {
+	a.cfg.LayoutMu.Lock()
+	defer a.cfg.LayoutMu.Unlock()
 	a.SyncKVMFrom(a.cfg.KVMLeft, a.cfg.KVMRight)
 }
 
@@ -1009,6 +1022,34 @@ func (a *App) SyncKVMFrom(oldLeft, oldRight string) {
 	}
 	a.pushKVM(a.cfg.KVMLeft, "right", false)
 	a.pushKVM(a.cfg.KVMRight, "left", false)
+}
+
+func (a *App) syncLegacyKVMLayout(ctx context.Context, neighbor string) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.cfg.LayoutMu.Lock()
+			done := a.cfg.KVMLeft != neighbor || a.cfg.KVMRight == neighbor
+			if !done {
+				for _, p := range a.store.Alive(a.ttl()) {
+					if p.Name == neighbor && a.trust.Has(p.ID) {
+						a.pushKVM(neighbor, "left", true)
+						a.pushKVM(neighbor, "right", false)
+						done = true
+						break
+					}
+				}
+			}
+			a.cfg.LayoutMu.Unlock()
+			if done {
+				return
+			}
+		}
+	}
 }
 
 // pushKVM 把布局信息推送给名为 neighbor 的节点（在线且已配对时）：
@@ -1036,18 +1077,36 @@ func (a *App) pushKVM(neighbor, remoteSide string, clear bool) {
 			V: 1, Type: "kvm", Name: "kvm-sync", Sender: a.cfg.NodeName,
 			Size: int64(len(payload)),
 		}
-		pp, hh, pl := p, hdr, payload
+		a.kvmPushMu.Lock()
+		if a.kvmPushes == nil {
+			a.kvmPushes = make(map[string]chan struct{})
+		}
+		previous := a.kvmPushes[p.ID]
+		done := make(chan struct{})
+		a.kvmPushes[p.ID] = done
+		a.kvmPushMu.Unlock()
 		go func() {
-			makePayload := func() (func(io.Writer) error, error) {
-				return func(w io.Writer) error { _, err := w.Write(pl); return err }, nil
+			defer func() {
+				a.kvmPushMu.Lock()
+				if a.kvmPushes[p.ID] == done {
+					delete(a.kvmPushes, p.ID)
+				}
+				close(done)
+				a.kvmPushMu.Unlock()
+			}()
+			if previous != nil {
+				<-previous
 			}
-			if _, err := a.sendToPeer(pp, hh, makePayload, 15*time.Second); err != nil {
-				log.Printf("KVM 布局同步到 %q 失败: %v", pp.Name, err)
+			makePayload := func() (func(io.Writer) error, error) {
+				return func(w io.Writer) error { _, err := w.Write(payload); return err }, nil
+			}
+			if _, err := a.sendToPeer(p, hdr, makePayload, 15*time.Second); err != nil {
+				log.Printf("KVM 布局同步到 %q 失败: %v", p.Name, err)
 			} else if clear {
-				log.Printf("KVM 布局已同步到 %q（已通知其移除本机%s邻）", pp.Name,
+				log.Printf("KVM 布局已同步到 %q（已通知其移除本机%s邻）", p.Name,
 					map[string]string{"left": "左", "right": "右"}[remoteSide])
 			} else {
-				log.Printf("KVM 布局已同步到 %q（本机为其%s邻）", pp.Name,
+				log.Printf("KVM 布局已同步到 %q（本机为其%s邻）", p.Name,
 					map[string]string{"left": "右", "right": "左"}[remoteSide])
 			}
 		}()
@@ -1065,9 +1124,15 @@ func (a *App) onKVMSync(kv transport.KVMSync) error {
 	if kv.PeerID == a.selfID {
 		return fmt.Errorf("不能与本机配对布局")
 	}
-	dst, sideName := &a.cfg.KVMLeft, "左"
+	if kv.PeerName == "" {
+		return fmt.Errorf("布局同步缺少节点名")
+	}
+	a.cfg.LayoutMu.Lock()
+	defer a.cfg.LayoutMu.Unlock()
+	oldLeft, oldRight := a.cfg.KVMLeft, a.cfg.KVMRight
+	dst, other, sideName := &a.cfg.KVMLeft, &a.cfg.KVMRight, "左"
 	if kv.Side == "right" {
-		dst, sideName = &a.cfg.KVMRight, "右"
+		dst, other, sideName = &a.cfg.KVMRight, &a.cfg.KVMLeft, "右"
 	}
 	if kv.Clear {
 		// 对端取消配置：仅当该侧当前确实是对端时才清除，
@@ -1080,6 +1145,7 @@ func (a *App) onKVMSync(kv transport.KVMSync) error {
 		}
 		*dst = ""
 		if err := a.cfg.Save(a.cfgPath()); err != nil {
+			*dst = kv.PeerName
 			return fmt.Errorf("保存配置失败: %w", err)
 		}
 		if svc := a.currentKVM(); svc != nil {
@@ -1089,11 +1155,21 @@ func (a *App) onKVMSync(kv transport.KVMSync) error {
 		return nil
 	}
 	*dst = kv.PeerName
+	if *other == kv.PeerName {
+		*other = ""
+	}
 	if err := a.cfg.Save(a.cfgPath()); err != nil {
+		a.cfg.KVMLeft, a.cfg.KVMRight = oldLeft, oldRight
 		return fmt.Errorf("保存配置失败: %w", err)
 	}
 	if svc := a.currentKVM(); svc != nil {
 		svc.UpdateNeighbors(a.cfg.KVMLeft, a.cfg.KVMRight)
+	}
+	if kv.Side == "left" && oldLeft != kv.PeerName {
+		a.pushKVM(oldLeft, "right", true)
+	}
+	if kv.Side == "right" && oldRight != kv.PeerName {
+		a.pushKVM(oldRight, "left", true)
 	}
 	log.Printf("布局同步：已将节点 %q 设为本机%s邻并即时生效", kv.PeerName, sideName)
 	return nil

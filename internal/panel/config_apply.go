@@ -16,6 +16,8 @@ import (
 // 校验失败时返回可读错误，已通过校验的字段会留在内存里（不落盘）；
 // 该行为与旧网页窗口一致，避免用户在修一个字段时丢掉其它已填内容。
 func ApplyConfig(core Core, cfg *config.Config, cfgPath string, in map[string]any) error {
+	cfg.LayoutMu.Lock()
+	defer cfg.LayoutMu.Unlock()
 	var errs []string
 
 	applyStr := func(key string, dst *string) {
@@ -76,6 +78,7 @@ func ApplyConfig(core Core, cfg *config.Config, cfgPath string, in map[string]an
 	// KVM 布局：允许空串（清除某一侧）；邻居名本机即时热更新，并推送到对端。
 	// 记录改动前的值：取消（清空）或换人时向旧邻居推送移除通知。
 	oldKVMLeft, oldKVMRight := cfg.KVMLeft, cfg.KVMRight
+	left, right := oldKVMLeft, oldKVMRight
 	kvmChanged := false
 	applyKVM := func(key string, dst *string) {
 		if v, ok := in[key]; ok {
@@ -88,8 +91,16 @@ func ApplyConfig(core Core, cfg *config.Config, cfgPath string, in map[string]an
 			kvmChanged = true
 		}
 	}
-	applyKVM("kvm_left", &cfg.KVMLeft)
-	applyKVM("kvm_right", &cfg.KVMRight)
+	applyKVM("kvm_left", &left)
+	applyKVM("kvm_right", &right)
+	if left != "" && left == right {
+		if _, setRight := in["kvm_right"]; setRight {
+			left = ""
+		} else {
+			right = ""
+		}
+		kvmChanged = true
+	}
 	kvmEnableChanged := false
 	if v, ok := in["kvm_enabled"]; ok {
 		if bv, ok := v.(bool); ok {
@@ -175,7 +186,9 @@ func ApplyConfig(core Core, cfg *config.Config, cfgPath string, in map[string]an
 			return fmt.Errorf("更新资源管理器右键菜单失败: %w", err)
 		}
 	}
+	cfg.KVMLeft, cfg.KVMRight = left, right
 	if err := cfg.Save(cfgPath); err != nil {
+		cfg.KVMLeft, cfg.KVMRight = oldKVMLeft, oldKVMRight
 		return fmt.Errorf("保存配置失败: %w", err)
 	}
 	log.Printf("配置已更新并保存")
@@ -196,7 +209,7 @@ func ApplyConfig(core Core, cfg *config.Config, cfgPath string, in map[string]an
 	if kvmChanged {
 		// 邻居改动即时生效（本机热更新 + 推送到对端，自动互为镜像；
 		// 取消/换人时同步通知旧邻居解除）
-		go core.SyncKVMFrom(oldKVMLeft, oldKVMRight)
+		core.SyncKVMFrom(oldKVMLeft, oldKVMRight)
 	}
 	return nil
 }

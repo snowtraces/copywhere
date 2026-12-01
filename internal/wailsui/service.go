@@ -179,6 +179,10 @@ type Service struct {
 	feedKeys map[string]struct{}
 	baseline int64 // 清屏基线（Unix 毫秒）：早于等于它的消息不上时间线，但仍在库里
 
+	// favMu 串行化收藏副本（收藏区文件）的复制/删除与收藏状态更新。
+	favMu   sync.Mutex
+	favPath string // 旧版 favorites.json 路径：只用于推导收藏区目录与旧数据迁移
+
 	// msgDB 是消息与收藏的 SQLite 存储。打开失败时为 nil，此时退化成
 	// 「只在内存里维护本次运行的消息」，不影响其它功能。
 	msgDB *store.Store
@@ -196,8 +200,13 @@ func NewService(core Core, cfg *config.Config, cfgPath string, bus *panel.Bus) *
 		bus:      bus,
 		started:  time.Now(),
 		feedKeys: make(map[string]struct{}),
+		favPath:  favoritesFilePath(cfgPath),
 	}
 	svc.openMessageStore()
+	// 老收藏（favorites.json 迁进来的）补收藏区文件副本：复制失败只记日志，不影响启动。
+	svc.favMu.Lock()
+	svc.migrateFavoriteFilesLocked()
+	svc.favMu.Unlock()
 
 	// 补齐「服务创建前已经收到」的记录：先入库，再并入当前时间线窗口。
 	if bus != nil {
@@ -246,6 +255,13 @@ func (s *Service) openMessageStore() {
 	for _, m := range window {
 		s.windowAppend(storeToView(m))
 	}
+}
+
+// store 返回消息库（未打开时为 nil）。
+func (s *Service) store() *store.Store {
+	s.feedMu.Lock()
+	defer s.feedMu.Unlock()
+	return s.msgDB
 }
 
 // Close 释放消息库（退出时调用；写入是即时的，没有待落盘缓冲）。
@@ -358,6 +374,8 @@ func (s *Service) StartBridge(ctx context.Context) {
 func (s *Service) State() State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.cfg.LayoutMu.Lock()
+	defer s.cfg.LayoutMu.Unlock()
 	peers := s.core.Peers()
 	disc := s.core.DiscoveryStatus()
 	return State{
@@ -393,9 +411,9 @@ func (s *Service) State() State {
 
 // Peers 返回在线节点视图（布局邻居带上 side）。
 func (s *Service) Peers() []Peer {
-	s.mu.Lock()
+	s.cfg.LayoutMu.Lock()
 	left, right := s.cfg.KVMLeft, s.cfg.KVMRight
-	s.mu.Unlock()
+	s.cfg.LayoutMu.Unlock()
 
 	peers := s.core.Peers()
 	out := make([]Peer, 0, len(peers))
@@ -525,13 +543,15 @@ func (s *Service) ClearFeed() (int, error) {
 }
 
 // Favorites 返回全部收藏消息（按时间升序）。收藏不受清屏基线影响。
+// 顺手给老收藏补收藏区文件副本（失败只记日志，不影响读取）。
 func (s *Service) Favorites() ([]panel.FileView, error) {
-	s.feedMu.Lock()
-	db := s.msgDB
-	s.feedMu.Unlock()
+	db := s.store()
 	if db == nil {
 		return nil, errors.New("消息库不可用，无法读取收藏")
 	}
+	s.favMu.Lock()
+	s.migrateFavoriteFilesLocked()
+	s.favMu.Unlock()
 	list, err := db.Favorites()
 	if err != nil {
 		return nil, err
@@ -543,47 +563,22 @@ func (s *Service) Favorites() ([]panel.FileView, error) {
 	return out, nil
 }
 
-// SetRecordFav 收藏 / 取消收藏一条消息，返回操作后的收藏总数。
-// 收藏状态存在消息库的 fav 列，不再单独维护一份 favorites.json。
-func (s *Service) SetRecordFav(id string, fav bool) (int, error) {
-	s.feedMu.Lock()
-	db := s.msgDB
-	s.feedMu.Unlock()
-	if db == nil {
-		return 0, errors.New("消息库不可用，无法收藏")
-	}
-	if err := db.SetFav(id, fav); err != nil {
-		return 0, err
-	}
-	// 时间线窗口里的同一条记录也要同步标记，避免下次重绘时星标回退。
-	s.feedMu.Lock()
-	for i := range s.feed {
-		if s.feed[i].ID == id {
-			s.feed[i].Fav = fav
-		}
-	}
-	s.feedMu.Unlock()
-
-	favs, err := db.Favorites()
-	if err != nil {
-		return 0, err
-	}
-	return len(favs), nil
-}
-
 // HistoryStats 是消息库的计数快照。
-// 前端用它区分"从来没有消息"和"清屏了但历史还在"这两种空时间线。
+// 前端用它区分"从来没有消息"和"清屏了但历史还在"这两种空时间线，
+// 以及判断哪些收藏早于清屏基线（不在时间线窗口里）。
 type HistoryStats struct {
-	Total     int `json:"total"`     // 库里保留的消息总数（含已清屏隐藏的）
-	Favorites int `json:"favorites"` // 收藏条数
+	Total     int   `json:"total"`     // 库里保留的消息总数（含已清屏隐藏的）
+	Favorites int   `json:"favorites"` // 收藏条数
+	Baseline  int64 `json:"baseline"`  // 清屏基线（Unix 毫秒），0=从未清屏
 }
 
 // History 返回消息库计数快照。
 func (s *Service) History() HistoryStats {
 	s.feedMu.Lock()
 	db := s.msgDB
-	st := HistoryStats{}
+	baseline := s.baseline
 	s.feedMu.Unlock()
+	st := HistoryStats{Baseline: baseline}
 	if db == nil {
 		return st
 	}
@@ -613,6 +608,8 @@ func (s *Service) Paired() []PairedNode {
 func (s *Service) Settings() Settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.cfg.LayoutMu.Lock()
+	defer s.cfg.LayoutMu.Unlock()
 	return Settings{
 		NodeName:      s.cfg.NodeName,
 		ReceiveDir:    s.cfg.ReceiveDir,

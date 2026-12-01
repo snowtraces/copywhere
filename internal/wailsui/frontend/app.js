@@ -9,7 +9,6 @@ const call = (method, ...args) => wails.Call.ByName(`${SVC}.${method}`, ...args)
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-
 // hlHTML 把搜索命中的子串包成 <mark>：先按纯文本切分再逐段转义，
 // 这样即使关键字里带 & < " 也不会切到 HTML 实体中间去。
 // 匹配规则是大小写不敏感的字面子串，与 Go 端 SQLite 的 LIKE 口径一致。
@@ -38,6 +37,7 @@ function hlHTML(text, q) {
 function nameHTML(text) {
   return app.search.q ? hlHTML(text, app.search.q) : esc(text);
 }
+
 const fmtBytes = (n) => {
   if (n == null || Number.isNaN(n)) return "—";
   if (n >= 1 << 30) return (n / (1 << 30)).toFixed(2) + " GB";
@@ -65,6 +65,7 @@ const THEMES = ["auto", "light", "dark"];
 // 图片缩略图缓存：记录本身只带路径，简约面板重绘时不应反复走 binding
 // 读盘 + base64。值为 data URL；失败缓存空串，避免同一张坏图反复重试。
 const imgPreviewCache = new Map();
+const pendingImagePreviews = new Map();
 
 // storeGet / storeSet：localStorage 在 WebView 里可能直接抛异常（存储被禁用、
 // 配额已满）。模块求值阶段抛出去会让整个 app.js 停在原地——boot() 都不会执行，
@@ -107,6 +108,7 @@ function isTextRecord(r) {
 // 发送记录指向用户原始文件（旧记录没有 path 字段时退回 detail）。
 function recordPath(r) {
   if (!r) return "";
+  if (r.fav && r.favoritePath) return r.favoritePath;
   if (r.path) return r.path;
   const detail = String(r.detail || "");
   if (!isTextRecord(r) && ABS_PATH_RE.test(detail)) return detail;
@@ -121,6 +123,7 @@ function previewImage(r, path) {
     const cached = imgPreviewCache.get(path);
     return cached ? Promise.resolve(cached) : Promise.reject(new Error("图片预览不可用"));
   }
+  if (pendingImagePreviews.has(path)) return pendingImagePreviews.get(path);
   // 两个方法各写一条字面量调用：静态检查（frontend_wiring_test.go）只匹配
   // 直接写字面量方法名的调用，拼成变量后改名/误删就检查不出来了。
   function cachePreview(src) {
@@ -135,10 +138,12 @@ function previewImage(r, path) {
     throw e;
   }
 
-  if (r.in) {
-    return call("ImagePreview", path).then(cachePreview, cacheFailed);
-  }
-  return call("LocalImagePreview", path).then(cachePreview, cacheFailed);
+  const request = r.in && path !== r.favoritePath
+    ? call("ImagePreview", path)
+    : call("LocalImagePreview", path);
+  const preview = request.then(cachePreview, cacheFailed).finally(() => pendingImagePreviews.delete(path));
+  pendingImagePreviews.set(path, preview);
+  return preview;
 }
 
 function copyRecordText(r) {
@@ -148,19 +153,18 @@ function copyRecordText(r) {
     .catch((e) => toast("复制失败: " + errText(e), true));
 }
 
-// 消息持久化：全部由 Go 端写进 ~/.copywhere/messages.db（SQLite）。
-// 前端不再自己维护 JSON / localStorage 副本——它只是这份数据的一个视图：
-//   - Records()        → 时间线窗口（清屏基线之后的最近记录）
-//   - Favorites()      → 收藏列表（全库，不受清屏影响）
-//   - SearchMessages() → 全库搜索（含已清屏隐藏的消息）
+// 消息持久化由 Go 端写进 ~/.copywhere/messages.db（SQLite）。前端不再维护任何
+// JSON / localStorage 副本——它只是这份数据的一个视图：
+//   Records()        → 时间线窗口（清屏基线之后的最近记录）
+//   Favorites()      → 收藏列表（全库，不受清屏影响）
+//   SearchMessages() → 全库搜索（含已清屏隐藏的消息）
 const SEARCH_MAX = 200; // 搜索一次最多取回多少条（与 Go 端默认值一致）
 const SEARCH_DEBOUNCE = 220; // 搜索输入去抖（ms）
 
 const app = {
   state: null,
   peers: [],
-  feed: [], // 时间线窗口（全部视图）
-  favs: [], // 收藏（全库）
+  feed: [],
   recordsSeen: new Set(),
   settings: null,
   paired: [],
@@ -171,14 +175,17 @@ const app = {
   theme: storeGet("cw-theme", "dark"),
   pendingPair: null,
   confirmFn: null,
+  receiveData: null,
+  receiveDataBusy: false,
+  receiveDataArea: "receive",
+  receiveDataRequest: 0,
   dragName: "",
-  lastDate: "",
-  favFilter: "all", // "all" | "fav"
+  feedFilter: "all", // "all" | "fav"
   search: { q: "", rows: [] }, // 搜索态：q 非空时时间线展示搜索结果
   searchTimer: 0,
   searchSeq: 0,
-  // 消息库计数快照（History）：用来区分"从来没有消息"和"清屏了但历史还在"
-  history: { total: 0, favorites: 0 },
+  // 消息库计数快照（History）：区分"从来没有消息"和"清屏了但历史还在"
+  history: { total: 0, favorites: 0, baseline: 0 },
   miniFavOnly: false, // 简约时间线是否仅显示收藏
   // 界面模式由 Go 端窗口控制器持有（wails-window.json），前端只缓存快照。
   ui: { mode: "standard", collapsed: false, edge: "right", alwaysOnTop: false },
@@ -280,46 +287,51 @@ async function loadPeers() {
 }
 
 async function loadRecords() {
-  const records = await call("Records");
+  const [records, favorites] = await Promise.all([
+    call("Records"),
+    call("Favorites").catch((e) => {
+      toast("读取收藏失败: " + errText(e), true);
+      return null;
+    }),
+  ]);
   const list = Array.isArray(records) ? records : [];
+  const saved = new Map((favorites || []).map((r) => [r.id, r]));
+  for (const r of list) {
+    const favorite = saved.get(r.id);
+    if (favorites) r.fav = !!favorite;
+    if (favorite) {
+      r.favoritePath = favorite.favoritePath;
+      saved.delete(r.id);
+    }
+  }
+  // 收藏里但不在当前窗口的（含被清屏隐藏的收藏）补进时间线：收藏永远可见
+  list.push(...saved.values());
+  list.sort((a, b) => (a.ts || 0) - (b.ts || 0));
   app.feed = [];
   app.recordsSeen.clear();
-  app.lastDate = "";
   for (const r of list) addRecord(r, true);
-  // 收藏是独立的一份全库数据（清屏也保留），必须单独取，不能从时间线里挑
-  await loadFavorites();
   await loadHistory();
   updateFavBadges();
-  renderFeed();
+  applyFeedFilter(true);
+  syncMini();
+  renderSub();
 }
 
-// loadHistory 读取消息库计数（总条数 / 收藏条数），用于空态说明。
+// loadHistory 读取消息库计数（总条数 / 收藏条数 / 清屏基线）。
 async function loadHistory() {
   try {
     const st = await call("History");
-    if (st) app.history = { total: st.total || 0, favorites: st.favorites || 0 };
+    if (st) {
+      app.history = {
+        total: st.total || 0,
+        favorites: st.favorites || 0,
+        baseline: st.baseline || 0,
+      };
+    }
   } catch (e) {
     // 消息库不可用：保持上一次的快照即可，不影响列表渲染
     console.warn("读取消息库计数失败", e);
   }
-}
-
-async function loadFavorites() {
-  try {
-    const favs = await call("Favorites");
-    app.favs = (Array.isArray(favs) ? favs : []).map(normalizeRecord);
-  } catch (e) {
-    // 消息库不可用时不要拖垮启动：只把收藏当作空
-    app.favs = [];
-    console.warn("读取收藏失败", e);
-  }
-}
-
-async function loadLogs() {
-  const lines = await call("Logs");
-  app.logs = (Array.isArray(lines) ? lines : []).slice(-1000);
-  if (app.logOpen) renderLogs();
-  updateLogBadge();
 }
 
 // ---------------------------------------------------------------- 消息搜索
@@ -351,14 +363,14 @@ async function runSearch(q) {
   } catch (e) {
     if (seq !== app.searchSeq) return;
     app.search = { q, rows: [] };
-    renderFeed();
+    applyFeedFilter(true);
     toast("搜索失败: " + errText(e), true);
     return;
   }
   // 请求期间用户又改了关键字：丢弃这次结果，避免结果与输入框不一致
   if (seq !== app.searchSeq) return;
   app.search = { q, rows };
-  renderFeed();
+  applyFeedFilter(true);
 }
 
 // exitSearch 退出搜索态，回到「全部 / 收藏」视图。
@@ -366,7 +378,7 @@ function exitSearch() {
   app.searchSeq++; // 让在途搜索结果失效
   const wasSearching = !!app.search.q;
   app.search = { q: "", rows: [] };
-  if (wasSearching) renderFeed();
+  if (wasSearching) applyFeedFilter(true);
 }
 
 // clearSearch 清空输入框并退出搜索。
@@ -380,6 +392,39 @@ function clearSearch() {
     app.searchTimer = 0;
   }
   exitSearch();
+}
+
+// normalizeRecord 补齐渲染需要的派生字段（搜索结果也走同一套字段）。
+function normalizeRecord(r) {
+  if (!r) return null;
+  const key = r.id || [r.date, r.time, r.in ? 1 : 0, r.peer, r.name, r.size, r.detail].join("|");
+  return { ...r, key, text: isTextRecord(r), fav: !!r.fav };
+}
+
+async function loadLogs() {
+  const lines = await call("Logs");
+  app.logs = (Array.isArray(lines) ? lines : []).slice(-1000);
+  if (app.logOpen) renderLogs();
+  updateLogBadge();
+}
+
+// slimFav 生成传给 SetFavorite 的精简记录（去掉渲染用字段，正文截断）。
+// id 是消息库主键：Go 端靠它定位要收藏的那条消息。
+function slimFav(r) {
+  return {
+    id: r.id || "",
+    date: r.date || "",
+    time: r.time || "",
+    in: !!r.in,
+    peer: r.peer || "",
+    name: r.name || "",
+    size: r.size || 0,
+    status: r.status || "",
+    detail: String(r.detail || "").slice(0, FEED_TEXT_MAX),
+    path: r.path || "",
+    text: !!r.text,
+    fav: true,
+  };
 }
 
 // ---------------------------------------------------------------- 界面模式（标准 / 简约）
@@ -546,7 +591,7 @@ function miniNearBottom() {
 }
 
 function miniFeedSignature() {
-  const source = app.miniFavOnly ? app.favs : app.feed;
+  const source = app.miniFavOnly ? app.feed.filter((r) => r.fav) : app.feed;
   const list = source.slice(-MINI_FEED_MAX);
   return (app.miniFavOnly ? "fav:" : "all:") + list.map((r) => (r.key || [r.date, r.time, r.in, r.name, r.detail].join("|")) + (r.fav ? ":1" : ":0")).join("~");
 }
@@ -554,7 +599,7 @@ function miniFeedSignature() {
 function renderMiniFeed() {
   const box = $("miniFeed");
   if (!box) return;
-  const source = app.miniFavOnly ? app.favs : app.feed;
+  const source = app.miniFavOnly ? app.feed.filter((r) => r.fav) : app.feed;
   const list = source.slice(-MINI_FEED_MAX);
   // 状态快照每 2 秒到达一次：内容没变就不重建 DOM，避免图片反复走 binding 读盘。
   const sig = miniFeedSignature();
@@ -612,7 +657,7 @@ function miniRow(r) {
   favBtn.innerHTML = `<svg class="ic" viewBox="0 0 24 24" style="width:10px;height:10px" aria-hidden="true">${starSvg(r.fav)}</svg>`;
   favBtn.onclick = (e) => {
     e.stopPropagation();
-    toggleRecordFav(r);
+    toggleRecordFav(r, favBtn);
   };
 
   if (r.in) head.append(nm, tm, favBtn);
@@ -879,7 +924,9 @@ function applyState(st) {
   $("selfName").textContent = st.nodeName || "—";
   $("selfIP").textContent = st.selfIP || "—";
   $("dockSelfName").textContent = st.nodeName || "—";
+  $("dockSelfName").title = st.nodeName || "";
   $("dockSelfIP").textContent = st.selfIP || "—";
+  $("dockSelfIP").title = st.selfIP || "";
   $("selfAvatar").textContent = initialOf(st.nodeName);
   $("layoutSelfInitial").textContent = initialOf(st.nodeName);
   $("layoutSelfName").textContent = st.nodeName || "—";
@@ -888,7 +935,7 @@ function applyState(st) {
     ["阈值", `${st.thresholdMB} MB`],
     ["已配对", String(st.pairedCount ?? 0)],
     ["监听", WATCH_LABEL[st.watchMode] || st.watchMode || "—"],
-  ].map(([k, v]) => `<div class="kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
+  ].map(([label, value]) => `<div class="kv"><dt>${esc(label)}</dt><dd title="${esc(value)}">${esc(value)}</dd></div>`).join("");
 
   const paused = !!st.paused;
   $("syncDot").classList.toggle("on", !paused);
@@ -913,11 +960,11 @@ function renderSub() {
   const st = app.state || {};
   const today = localDateStr(new Date());
   const todayCount = app.feed.filter((r) => r.date === today).length;
-  const favCount = app.favs.length;
+  const favCount = app.history.favorites || app.feed.filter((r) => r.fav).length;
   const head = `在线 ${app.peers.length} · 已配对 ${st.pairedCount || 0}`;
   if (app.search.q) {
     $("stageSub").textContent = `${head} · 搜索「${app.search.q}」命中 ${app.search.rows.length} 条`;
-  } else if (app.favFilter === "fav") {
+  } else if (app.feedFilter === "fav") {
     $("stageSub").textContent = `${head} · 收藏 ${favCount} 条`;
   } else {
     $("stageSub").textContent = `${head} · 今日 ${todayCount} 条` + (favCount > 0 ? ` · 收藏 ${favCount}` : "");
@@ -958,26 +1005,34 @@ function peerCard(p) {
   if (p.paired) tags.push('<span class="tag ok">已配对</span>');
   else tags.push('<span class="tag mute">未配对</span>');
   if (p.blocked) tags.push('<span class="tag warn">鉴权被拒</span>');
-  if (p.side === "left") tags.push('<span class="tag">左邻</span>');
-  if (p.side === "right") tags.push('<span class="tag">右邻</span>');
+
+  const ips = p.ips || [];
+  const ip = ips[0] || "";
+  const endpoint = ip.includes(":") && p.tcpPort ? `[${ip}]` : ip;
+  const address = endpoint
+    ? (p.tcpPort ? `${endpoint}:${p.tcpPort}` : endpoint)
+    : (p.tcpPort ? `端口 ${p.tcpPort}` : "—");
 
   card.innerHTML = `
     <div class="head">
-      <div class="avatar">${esc(initialOf(p.name))}</div>
+      <div class="avatar" aria-hidden="true">${esc(initialOf(p.name))}</div>
       <div class="who">
         <div class="nm"><span class="nm-txt" title="${esc(p.name)}">${esc(p.name)}</span></div>
-        <div class="sub" title="${esc((p.ips || []).join(", "))}">${esc((p.ips || [])[0] || "—")} · :${p.tcpPort || "—"}</div>
+        <div class="sub" title="${esc([address, ...ips.slice(1)].join(" · "))}">${esc(address)}</div>
       </div>
       <span class="peer-dot${p.blocked ? " err" : " on"}" title="${p.blocked ? "鉴权被拒" : "在线"}"></span>
     </div>
     <div class="meta">
-      ${tags.join("")}
-      <span class="sep"></span>
-      <span>活跃 ${esc(p.idle || "—")}</span>
-      <span class="sep"></span>
-      <span>${(p.ips || []).length} 个地址</span>
+      <div class="tags">${tags.join("")}</div>
+      <div class="peer-detail">
+        <span>活跃 ${esc(p.idle || "—")}</span>
+        <span class="sep" aria-hidden="true"></span>
+        <span>${ips.length} 个地址</span>
+      </div>
     </div>
-    <div class="acts"></div>`;
+    <div class="acts">
+      <div class="neighbor-actions" role="group" aria-label="配置屏幕邻居"></div>
+    </div>`;
 
   const acts = card.querySelector(".acts");
   if (!p.paired) {
@@ -997,7 +1052,7 @@ function peerCard(p) {
         b.textContent = "配对";
       }
     };
-    acts.appendChild(b);
+    acts.prepend(b);
   } else {
     const un = document.createElement("button");
     un.className = "chipbtn";
@@ -1011,31 +1066,35 @@ function peerCard(p) {
           toast("解除失败: " + errText(e), true);
         }
       });
-    acts.appendChild(un);
+    acts.prepend(un);
   }
 
-  const left = document.createElement("button");
-  left.className = "chipbtn";
-  left.textContent = "← 左邻";
-  left.title = "把该节点配置为本机左邻（光标推向左边缘时控制它）";
-  left.onclick = () => setNeighbor("left", p.name);
-  const right = document.createElement("button");
-  right.className = "chipbtn";
-  right.textContent = "右邻 →";
-  right.title = "把该节点配置为本机右邻（光标推向右边缘时控制它）";
-  right.onclick = () => setNeighbor("right", p.name);
-  acts.appendChild(left);
-  acts.appendChild(right);
+  const neighbors = card.querySelector(".neighbor-actions");
+  for (const [side, label, direction] of [["left", "← 左邻", "左"], ["right", "右邻 →", "右"]]) {
+    const button = document.createElement("button");
+    button.className = "chipbtn";
+    button.textContent = label;
+    const selected = p.side === side;
+    button.title = selected ? `取消${direction}邻` : `设为${direction}邻`;
+    button.setAttribute("aria-pressed", String(selected));
+    button.onclick = () => setNeighbor(side, selected ? "" : p.name);
+    neighbors.appendChild(button);
+  }
 
   return card;
 }
 
 async function setNeighbor(side, name) {
+  if (app.neighborBusy) return;
+  app.neighborBusy = true;
   try {
     await call("SetKVMNeighbor", side, name);
-    toast(`${name || "（空）"} 已设为${side === "left" ? "左" : "右"}邻${name ? "" : "，已清除"}`);
+    const label = side === "left" ? "左邻" : "右邻";
+    toast(name ? `${name} 已设为${label}` : `已清除${label}`);
   } catch (e) {
     toast("更新布局失败: " + errText(e), true);
+  } finally {
+    app.neighborBusy = false;
   }
 }
 
@@ -1224,112 +1283,21 @@ function syncDiscTicker(active) {
 
 // ---------------------------------------------------------------- 时间线
 
-// normalizeRecord 补齐渲染需要的派生字段。
-// key 用数据库主键（Go 端保证每条消息都有 ID）：它既是 DOM 的 dataset.key，
-// 也是收藏/去重的关联键。
-function normalizeRecord(r) {
-  if (!r) return null;
-  const key = r.id || [r.date, r.time, r.in ? 1 : 0, r.peer, r.name, r.size, r.detail].join("|");
-  return { ...r, key, text: isTextRecord(r), fav: !!r.fav };
-}
-
-// feedRows 返回当前视图要展示的记录：
-//   搜索态 > 收藏视图 > 全部视图。
-function feedRows() {
-  if (app.search.q) return app.search.rows;
-  if (app.favFilter === "fav") return app.favs;
-  return app.feed;
-}
-
-// clearRows 只移除消息行与日期分隔，保留 timeline 里的三个空态块。
-function clearRows() {
-  const timeline = $("timeline");
-  if (!timeline) return;
-  for (const node of timeline.querySelectorAll(".chat-row, .fdate")) node.remove();
-}
-
-// renderFeed 全量重绘时间线（切换视图、清屏、搜索、收藏变化时用）。
-function renderFeed() {
-  const timeline = $("timeline");
-  if (!timeline) return;
-  clearRows();
-  app.lastDate = "";
-  const rows = feedRows();
-  for (const r of rows) {
-    if (r.date !== app.lastDate) {
-      app.lastDate = r.date;
-      timeline.appendChild(dateSeparator(r.date));
-    }
-    timeline.appendChild(recordRow(r));
-  }
-  applyEmptyStates();
-  renderSub();
-  scrollToBottom();
-}
-
-// feedEmptyCopy 缓存 index.html 里的默认空态文案：切成「已清屏」说明后还能切回来。
-let feedEmptyCopy = null;
-
-function rememberFeedEmptyCopy() {
-  const box = $("feedEmpty");
-  if (!box || feedEmptyCopy) return;
-  const t = box.querySelector(".fe-title");
-  const h = box.querySelector(".fe-hint");
-  feedEmptyCopy = { title: t ? t.textContent : "", hint: h ? h.textContent : "" };
-}
-
-// applyEmptyStates 决定三个空态块显示哪一个。
-function applyEmptyStates() {
-  const empty = $("feedEmpty");
-  const favEmpty = $("favEmpty");
-  const searchEmpty = $("searchEmpty");
-  const rows = feedRows().length;
-  const searching = !!app.search.q;
-  const favView = !searching && app.favFilter === "fav";
-  if (empty) empty.hidden = searching || favView || rows > 0;
-  if (favEmpty) favEmpty.hidden = !favView || rows > 0;
-  if (searchEmpty) searchEmpty.hidden = !searching || rows > 0;
-
-  // 时间线空了但消息库里还有历史 = 上次清屏留下的，别让用户以为消息丢了。
-  const clearedOnly = !searching && !favView && rows === 0 && (app.history.total || 0) > 0;
-  const title = empty && empty.querySelector(".fe-title");
-  const hint = empty && empty.querySelector(".fe-hint");
-  if (title && hint && feedEmptyCopy) {
-    if (clearedOnly) {
-      title.textContent = "已清屏";
-      hint.textContent =
-        `清屏只隐藏了时间线，消息没有删除：本地消息库仍有 ${app.history.total} 条历史` +
-        (app.history.favorites > 0 ? `（含 ${app.history.favorites} 条收藏）` : "") +
-        `。用上方搜索（Ctrl+F）可以找回更早的记录。`;
-    } else {
-      title.textContent = feedEmptyCopy.title;
-      hint.textContent = feedEmptyCopy.hint;
-    }
-  }
-}
-
 function addRecord(r, silent) {
+  if (!r) return;
+  // rec 同时是 app.feed 里的元素和传给 recordRow 的对象，共享同一引用，
+  // 确保 toggleRecordFav(r) 修改 r.fav 后 app.feed.filter(r=>r.fav) 能感知到。
   const rec = normalizeRecord(r);
-  if (!rec) return;
   if (app.recordsSeen.has(rec.key)) return;
   app.recordsSeen.add(rec.key);
   app.feed.push(rec);
 
-  // 只有「全部」视图且没在搜索时才增量追加：其余视图由 renderFeed 统一重绘，
-  // 否则新消息会混进收藏/搜索结果列表里。
-  if (!app.search.q && app.favFilter === "all") {
-    const timeline = $("timeline");
-    const near = nearBottom();
-    if (rec.date !== app.lastDate) {
-      app.lastDate = rec.date;
-      timeline.appendChild(dateSeparator(rec.date));
-    }
-    timeline.appendChild(recordRow(rec));
-    applyEmptyStates();
-    if (near || silent) scrollToBottom();
-  }
-  renderSub();
+  if (silent) return;
+  applyFeedFilter(nearBottom());
   updateFavBadges();
+  if (app.ui.mode === "standard" && app.view !== "layout") {
+    $("feedAnnouncement").textContent = `${rec.in ? "收到" : "已发送"}消息 ${rec.time || ""}`;
+  }
   // 简约面板可见时增量重绘；收起成图标时只把新记录记到角标上。
   if (app.ui && app.ui.mode === "mini" && app.ui.collapsed) bumpMiniBadge();
   else syncMini();
@@ -1364,6 +1332,104 @@ function nearBottom() {
 function scrollToBottom() {
   const t = $("timeline");
   t.scrollTop = t.scrollHeight;
+}
+
+const feedViewport = {
+  entries: [],
+  offsets: [0],
+  sizes: new Map(),
+  mounted: new Map(),
+  frame: 0,
+  width: 0,
+  pendingBottom: false,
+  anchor: null,
+};
+
+function entryAt(offset, offsets) {
+  let start = 0, end = offsets.length - 1;
+  while (start < end) {
+    const mid = Math.floor((start + end) / 2);
+    if (offsets[mid + 1] <= offset) start = mid + 1;
+    else end = mid;
+  }
+  return start;
+}
+
+function scheduleTimeline() {
+  if (feedViewport.frame) return;
+  feedViewport.frame = requestAnimationFrame(() => {
+    feedViewport.frame = 0;
+    renderTimeline();
+  });
+}
+
+const timelineResize = new ResizeObserver(scheduleTimeline);
+
+function removeTimelineEntry(key, el) {
+  timelineResize.unobserve(el);
+  el.remove();
+  feedViewport.mounted.delete(key);
+}
+
+function renderTimeline(bottom = false) {
+  const timeline = $("timeline");
+  const { entries, mounted, sizes, offsets: oldOffsets } = feedViewport;
+  if (!timeline.clientHeight) {
+    feedViewport.pendingBottom ||= bottom;
+    return;
+  }
+  const previousTop = timeline.scrollTop;
+  const requestedBottom = bottom || feedViewport.pendingBottom;
+  feedViewport.pendingBottom = false;
+  const anchor = entryAt(Math.max(0, previousTop - 16), oldOffsets);
+  const retainedAnchor = feedViewport.anchor;
+  feedViewport.anchor = null;
+
+  if (feedViewport.width !== timeline.clientWidth) {
+    feedViewport.width = timeline.clientWidth;
+    sizes.clear();
+  }
+  for (const [key, el] of mounted) sizes.set(key, el.offsetHeight);
+
+  const offsets = [0];
+  for (const entry of entries) {
+    offsets.push(offsets.at(-1) + (sizes.get(entry.key) || (entry.record ? 100 : 32)));
+  }
+  feedViewport.offsets = offsets;
+  const height = offsets.at(-1);
+  const resized = height !== oldOffsets.at(-1);
+  const wasAtBottom = previousTop >= oldOffsets.at(-1) + 30 - timeline.clientHeight;
+  const stick = requestedBottom || (resized && wasAtBottom);
+  const delta = retainedAnchor
+    ? offsets[retainedAnchor.index] - retainedAnchor.offset
+    : (offsets[anchor] || 0) - (oldOffsets[anchor] || 0);
+  const top = stick ? Math.max(0, height + 32 - timeline.clientHeight) : Math.max(0, previousTop + delta);
+  const overscan = Math.max(360, timeline.clientHeight / 2);
+  const first = entryAt(Math.max(0, top - 16 - overscan), offsets);
+  const last = Math.min(entries.length, entryAt(top + timeline.clientHeight + overscan, offsets) + 1);
+  const visible = entries.slice(first, last);
+  const visibleKeys = new Set(visible.map((entry) => entry.key));
+  for (const [key, el] of mounted) {
+    if (!visibleKeys.has(key)) removeTimelineEntry(key, el);
+  }
+  $("feedBefore").style.height = `${offsets[first]}px`;
+  const after = $("feedAfter");
+  after.style.height = `${height - offsets[last]}px`;
+  let cursor = $("feedBefore").nextElementSibling;
+  for (const entry of visible) {
+    let el = mounted.get(entry.key);
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "feed-entry";
+      el.append(entry.record ? recordRow(entry.record) : dateSeparator(entry.date));
+      mounted.set(entry.key, el);
+      timelineResize.observe(el);
+    }
+    if (el !== cursor) after.parentNode.insertBefore(el, cursor);
+    cursor = el.nextElementSibling;
+  }
+  if (stick) scrollToBottom();
+  else if (delta) timeline.scrollTop = top;
 }
 
 function recordRow(r) {
@@ -1427,7 +1493,7 @@ function recordRow(r) {
 
   // 收藏按钮
   const favBtn = iconButton(r.fav ? "取消收藏" : "收藏", starSvg(r.fav), () => {
-    toggleRecordFav(r);
+    toggleRecordFav(r, favBtn);
   });
   favBtn.classList.add("fav-btn");
   if (r.fav) favBtn.classList.add("fav-active");
@@ -1444,120 +1510,122 @@ function starSvg(filled) {
   return '<path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>';
 }
 
-function updateRecordRowFav(row, r) {
-  row.classList.toggle("is-fav", !!r.fav);
-  const favBtn = row.querySelector(".fav-btn");
-  if (favBtn) {
-    favBtn.title = r.fav ? "取消收藏" : "收藏";
-    favBtn.setAttribute("aria-label", favBtn.title);
-    favBtn.innerHTML = `<svg class="ic" viewBox="0 0 24 24" style="width:13px;height:13px" aria-hidden="true">${starSvg(r.fav)}</svg>`;
-    favBtn.classList.toggle("fav-active", !!r.fav);
+function updateFavoriteView(r, favorite) {
+  if (r.favoritePath && r.favoritePath !== favorite?.favoritePath) imgPreviewCache.delete(r.favoritePath);
+  r.fav = !!favorite;
+  r.favoritePath = favorite?.favoritePath || "";
+  const holder = feedViewport.mounted.get("record:" + r.key);
+  if (!holder) return;
+  const restoreFocus = document.activeElement === holder.querySelector(".fav-btn");
+  holder.replaceChildren(recordRow(r));
+  if (restoreFocus) holder.querySelector(".fav-btn")?.focus({ preventScroll: true });
+}
+
+async function toggleRecordFav(r, button) {
+  if (!r || r.favBusy) return;
+  r.favBusy = true;
+  button?.setAttribute("aria-busy", "true");
+  const selected = !r.fav;
+  try {
+    const favorite = await call("SetFavorite", slimFav(r), selected);
+    r.id = favorite.id || r.id;
+    r.favBusy = false;
+    updateFavoriteView(r, selected ? favorite : null);
+    updateFavBadges();
+    applyFeedFilter();
+    app.miniFeedSig = null;
+    syncMini();
+    void loadHistory().then(updateFavBadges);
+  } catch (e) {
+    toast((selected ? "收藏失败: " : "取消收藏失败: ") + errText(e), true);
+  } finally {
+    r.favBusy = false;
+    button?.removeAttribute("aria-busy");
   }
 }
 
-function updateMiniRowFav(row, r) {
-  row.classList.toggle("is-fav", !!r.fav);
-  const favBtn = row.querySelector(".mini-fav-btn");
-  if (favBtn) {
-    favBtn.title = r.fav ? "取消收藏" : "收藏";
-    favBtn.setAttribute("aria-label", favBtn.title);
-    favBtn.classList.toggle("fav-active", !!r.fav);
-    favBtn.innerHTML = `<svg class="ic" viewBox="0 0 24 24" style="width:10px;height:10px" aria-hidden="true">${starSvg(r.fav)}</svg>`;
-  }
+// feedEmptyCopy 缓存默认空态文案：切成「已清屏」说明后还能切回来。
+let feedEmptyCopy = null;
+
+function rememberFeedEmptyCopy() {
+  const box = $("feedEmpty");
+  if (!box || feedEmptyCopy) return;
+  const t = box.querySelector(".fe-title");
+  const h = box.querySelector(".fe-hint");
+  feedEmptyCopy = { title: t ? t.textContent : "", hint: h ? h.textContent : "" };
 }
 
-// toggleRecordFav 收藏 / 取消收藏：先改本地视图，再落库（失败回滚）。
-// 收藏状态存在本地消息库的 fav 列，不再另存一份 JSON 副本。
-function toggleRecordFav(r) {
-  if (!r) return;
-  const next = !r.fav;
-  r.fav = next;
-  syncFavList(r);
-
-  // 同步标准界面所有匹配当前记录 key 的 DOM 行
-  if (r.key) {
-    const rows = document.querySelectorAll("#timeline .chat-row");
-    rows.forEach((row) => {
-      if (row.dataset.key === r.key) {
-        updateRecordRowFav(row, r);
-      }
-    });
-
-    // 同步简约界面 DOM 行：就地更新类名与星标，避免 innerHTML 重建导致页面刷新跳动
-    const miniRows = document.querySelectorAll("#miniFeed .mini-row");
-    miniRows.forEach((row) => {
-      if (row.dataset.key === r.key) {
-        updateMiniRowFav(row, r);
-      }
-    });
+function applyFeedFilter(bottom = false) {
+  const searching = !!app.search.q;
+  const isFavView = !searching && app.feedFilter === "fav";
+  const source = searching ? app.search.rows : app.feed;
+  // 键里带上搜索关键字：虚拟时间线按 key 复用已挂载的行，不加标记的话
+  // 搜索结果会复用"没有高亮"的旧行（mark 永远出不来）。
+  const tag = searching ? "@q:" + app.search.q : "";
+  const entries = [];
+  let lastDate;
+  for (const r of source) {
+    if (isFavView && !r.fav) continue;
+    if (r.date !== lastDate) {
+      lastDate = r.date;
+      entries.push({ key: "date:" + r.key + tag, date: r.date });
+    }
+    entries.push({ key: "record:" + r.key + tag, record: r });
   }
-
-  updateFavBadges();
-  // 收藏视图下取消收藏需要把这条从列表里移走；搜索/全部视图只需就地更新星标。
-  if (app.favFilter === "fav" && !app.search.q) {
-    renderFeed();
-  } else {
-    applyEmptyStates();
-    renderSub();
-  }
-
-  // 若处于简约模式
-  if (app.ui && app.ui.mode === "mini") {
-    if (app.miniFavOnly) {
-      // 仅在"仅看收藏"过滤视图下，取消收藏需要移出列表才重新渲染
-      app.miniFeedSig = null;
-      renderMiniFeed();
-    } else {
-      // 全量时间线下已就地更新 DOM，同步最新签名以防后续定时器误判重建
-      app.miniFeedSig = miniFeedSignature();
+  const previousEntries = feedViewport.entries;
+  if (!bottom && previousEntries.length) {
+    const current = entryAt(Math.max(0, $("timeline").scrollTop - 16), feedViewport.offsets);
+    const entry = previousEntries[current];
+    if (entry && entry.key !== entries[current]?.key) {
+      const index = entries.findIndex((item) => item.key === entry.key);
+      if (index >= 0) feedViewport.anchor = { index, offset: feedViewport.offsets[current] };
     }
   }
-
-  call("SetRecordFav", r.key, next)
-    .then(() => updateFavBadges())
-    .catch((e) => {
-      // 落库失败：把本地状态改回去，避免界面与消息库不一致
-      r.fav = !next;
-      syncFavList(r);
-      updateFavBadges();
-      renderFeed();
-      toast("收藏失败: " + errText(e), true);
-    });
-}
-
-// syncFavList 让 app.favs 与单条记录的收藏状态保持一致。
-function syncFavList(r) {
-  if (!r.key) return;
-  const idx = app.favs.findIndex((x) => x.key === r.key);
-  if (r.fav && idx < 0) {
-    app.favs.push(normalizeRecord({ ...r, fav: true }));
-    app.favs.sort((a, b) => (a.ts || 0) - (b.ts || 0));
-  } else if (!r.fav && idx >= 0) {
-    app.favs.splice(idx, 1);
+  feedViewport.entries = entries;
+  $("feedWindow").hidden = entries.length === 0;
+  $("searchEmpty").hidden = !searching || entries.length > 0;
+  $("feedEmpty").hidden = searching || isFavView || entries.length > 0;
+  $("favEmpty").hidden = searching || !isFavView || entries.length > 0;
+  // 时间线空了但消息库里还有历史 = 上次清屏留下的，别让用户以为消息丢了。
+  const clearedOnly = !searching && !isFavView && entries.length === 0 && (app.history.total || 0) > 0;
+  const title = $("feedEmpty").querySelector(".fe-title");
+  const hint = $("feedEmpty").querySelector(".fe-hint");
+  if (title && hint && feedEmptyCopy) {
+    if (clearedOnly) {
+      title.textContent = "已清屏";
+      hint.textContent =
+        `清屏只隐藏了时间线，消息没有删除：本地消息库仍有 ${app.history.total} 条历史` +
+        (app.history.favorites > 0 ? `（含 ${app.history.favorites} 条收藏）` : "") +
+        `。用上方搜索（Ctrl+F）可以找回更早的记录。`;
+    } else {
+      title.textContent = feedEmptyCopy.title;
+      hint.textContent = feedEmptyCopy.hint;
+    }
   }
+  renderTimeline(bottom);
+  renderSub();
 }
 
 function setFeedFilter(filter) {
-  const next = filter === "fav" ? "fav" : "all";
-  if (next === app.favFilter) return;
-  app.favFilter = next;
+  app.feedFilter = filter;
   const filterAll = $("filterAll");
   const filterFav = $("filterFav");
   if (filterAll) {
-    filterAll.classList.toggle("active", next === "all");
-    filterAll.setAttribute("aria-selected", next === "all" ? "true" : "false");
+    filterAll.classList.toggle("active", filter === "all");
+    filterAll.setAttribute("aria-selected", filter === "all" ? "true" : "false");
   }
   if (filterFav) {
-    filterFav.classList.toggle("active", next === "fav");
-    filterFav.setAttribute("aria-selected", next === "fav" ? "true" : "false");
+    filterFav.classList.toggle("active", filter === "fav");
+    filterFav.setAttribute("aria-selected", filter === "fav" ? "true" : "false");
   }
   // 切换视图即退出搜索：否则会看到"点了收藏却还是搜索结果"的困惑
   if (app.search.q) clearSearch();
-  else renderFeed();
+  else applyFeedFilter(true);
 }
 
 function updateFavBadges() {
-  const count = app.favs.length;
+  // 以消息库计数为准：清屏后时间线可能空了，但收藏还在
+  const count = app.history.favorites || app.feed.filter((r) => r.fav).length;
   const badge = $("favBadge");
   if (badge) {
     badge.textContent = String(count);
@@ -1569,7 +1637,7 @@ function updateFavBadges() {
 function updateMiniFavBtn() {
   const btn = $("btnMiniFavFilter");
   if (!btn) return;
-  const count = app.favs.length;
+  const count = app.history.favorites || app.feed.filter((r) => r.fav).length;
   btn.textContent = count > 0 ? `收藏 (${count})` : "收藏";
   btn.classList.toggle("active", app.miniFavOnly);
   btn.title = app.miniFavOnly ? "切换回全部消息" : "仅查看已收藏消息";
@@ -1585,15 +1653,15 @@ function toggleMiniFavFilter() {
 function renderRecordBody(r) {
   if (r.text) {
     const d = document.createElement("div");
-    d.className = "b-text";
-    const text = r.detail && r.detail.trim() ? r.detail : r.name;
+    d.className = r.expanded ? "b-text open" : "b-text";
+    const bodyText = r.detail && r.detail.trim() ? r.detail : r.name;
     // 搜索态才走 innerHTML（为了高亮），平时仍用 textContent，避免任何注入面。
-    if (app.search.q) d.innerHTML = hlHTML(text, app.search.q);
-    else d.textContent = text;
+    if (app.search.q) d.innerHTML = hlHTML(bodyText, app.search.q);
+    else d.textContent = bodyText;
     d.title = "点击展开 / 收起；双击复制";
     d.onclick = (e) => {
       if (e.detail > 1) return; // 双击只负责复制
-      d.classList.toggle("open");
+      r.expanded = d.classList.toggle("open");
     };
     return { el: d };
   }
@@ -1604,11 +1672,6 @@ function renderRecordBody(r) {
     img.className = "b-img";
     img.alt = r.name || "图片";
     img.title = "点击放大；双击打开文件位置";
-    // 图片解码前气泡没有高度，加载完成后若原本贴底则重新贴底。
-    const stick = nearBottom();
-    img.addEventListener("load", () => {
-      if (stick) scrollToBottom();
-    });
     const fallback = fileCard(r);
     const fail = () => {
       if (img.parentNode === wrap) {
@@ -1783,7 +1846,7 @@ function renderSlot(side, name) {
   } else {
     inner += `<div class="bezel">
         <button class="scr-x" data-clear="${side}" title="清除该侧邻居" aria-label="清除该侧邻居">
-          <svg class="ic" viewBox="0 0 24 24" style="width:11px;height:11px"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
         </button>
         <span class="initial">${esc(initialOf(name))}</span>
         <span class="scr-name" title="${esc(name)}">${esc(name)}</span>
@@ -1810,10 +1873,9 @@ function renderLayoutPeers() {
     chip.className = "dev-chip";
     chip.draggable = true;
     chip.dataset.name = p.name;
-    const sideTag = p.side === "left" ? '<span class="chip-side">左邻</span>' : p.side === "right" ? '<span class="chip-side">右邻</span>' : "";
-    chip.innerHTML = `<span class="nm" title="${esc(p.name)}">${esc(p.name)}</span>${sideTag}
-      <button class="mini" data-side="left" title="设为左邻">左</button>
-      <button class="mini" data-side="right" title="设为右邻">右</button>`;
+    chip.innerHTML = `<span class="nm" title="${esc(p.name)}">${esc(p.name)}</span>
+      <button class="mini" data-side="left">左</button>
+      <button class="mini" data-side="right">右</button>`;
     chip.addEventListener("dragstart", (e) => {
       app.dragName = p.name;
       chip.classList.add("dragging");
@@ -1825,7 +1887,13 @@ function renderLayoutPeers() {
       app.dragName = "";
     });
     chip.querySelectorAll(".mini").forEach((b) => {
-      b.onclick = () => setNeighbor(b.dataset.side, p.name);
+      const side = b.dataset.side;
+      const selected = p.side === side;
+      const label = side === "left" ? "左邻" : "右邻";
+      b.title = selected ? `取消${label}` : `设为${label}`;
+      b.setAttribute("aria-label", label);
+      b.setAttribute("aria-pressed", String(selected));
+      b.onclick = () => setNeighbor(side, selected ? "" : p.name);
     });
     box.appendChild(chip);
   }
@@ -1976,13 +2044,10 @@ async function respondPair(accept) {
 
 async function openSettings() {
   try {
-    const [s, paired, info, hist] = await Promise.all([
-      call("Settings"), call("Paired"), call("Info"), call("History"),
-    ]);
+    const [s, paired, info] = await Promise.all([call("Settings"), call("Paired"), call("Info")]);
     app.settings = s;
     app.paired = Array.isArray(paired) ? paired : [];
     app.info = info;
-    if (hist) app.history = { total: hist.total || 0, favorites: hist.favorites || 0 };
     fillSettings(s);
     renderPaired();
     fillAbout();
@@ -1992,7 +2057,6 @@ async function openSettings() {
     toast("打开设置失败: " + errText(e), true);
   }
 }
-
 
 function fillSettings(s) {
   if (!s) return;
@@ -2211,6 +2275,109 @@ function toast(message, isErr) {
   setTimeout(() => box.remove(), ms);
 }
 
+function updateFeedDataSelection() {
+  const checkboxes = $("feedDataRows").querySelectorAll('input[type="checkbox"]');
+  const selected = $("feedDataRows").querySelectorAll("input:checked").length;
+  $("feedDataSelectAll").disabled = app.receiveDataBusy || checkboxes.length === 0;
+  $("feedDataSelectAll").checked = selected > 0 && selected === checkboxes.length;
+  $("feedDataSelectAll").indeterminate = selected > 0 && selected < checkboxes.length;
+  $("btnCleanFeedData").disabled = app.receiveDataBusy || selected === 0;
+  $("btnCleanFeedData").textContent = selected ? `删除选中文件 (${selected})` : "删除选中文件";
+}
+
+function renderFeedData(message) {
+  const data = app.receiveData;
+  const favoriteArea = app.receiveDataArea === "favorite";
+  const files = data?.files || [];
+  const minSize = Number($("feedDataMinSize").value) * 1024 ** 2;
+  const matches = Array.from(files.entries()).filter(([, file]) => file.size >= minSize);
+  const matchedBytes = matches.reduce((total, [, file]) => total + file.size, 0);
+  $("feedDataDir").textContent = data?.directory || "";
+  $("feedSummary").innerHTML = data ? `
+    <div><dt>文件总数</dt><dd>${files.length}</dd></div>
+    <div><dt>文件总大小</dt><dd>${esc(fmtBytes(data.totalBytes))}</dd></div>` : "";
+  $("feedDataMatches").textContent = data ? `显示 ${matches.length} 个文件 · ${fmtBytes(matchedBytes)}` : "";
+  $("feedDataStatus").textContent = message || (data && !matches.length
+    ? files.length ? "没有符合当前大小条件的文件。" : (favoriteArea ? "收藏区暂无文件。" : "接收目录中暂无文件。")
+    : "");
+  $("feedDataTable").hidden = matches.length === 0;
+  const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" });
+  $("feedDataRows").innerHTML = matches.map(([index, file]) => {
+    const label = favoriteArea ? file.path.split("/").at(-1) : file.path;
+    return `<tr><td><input type="checkbox" value="${index}" aria-label="选择 ${esc(label)}"></td>
+      <td title="${esc(file.path)}">${esc(label)}</td><td class="mono">${esc(fmtBytes(file.size))}</td>
+      <td class="mono">${esc(dateFormat.format(new Date(file.modifiedAt)))}</td></tr>`;
+  }).join("");
+  $("btnRefreshFeedData").disabled = app.receiveDataBusy;
+  $("feedDataMinSize").disabled = !data;
+  updateFeedDataSelection();
+}
+
+async function refreshFeedData(cleanup) {
+  if (app.receiveDataCleaning) return;
+  const area = app.receiveDataArea;
+  const favoriteArea = area === "favorite";
+  const request = ++app.receiveDataRequest;
+  app.receiveDataBusy = true;
+  app.receiveDataCleaning = !!cleanup;
+  const areaButtons = $("feedDataBackdrop").querySelectorAll("[data-data-area]");
+  for (const button of areaButtons) {
+    button.disabled = !!cleanup;
+    button.setAttribute("aria-pressed", String(button.dataset.dataArea === area));
+  }
+  app.receiveData = null;
+  const areaLabel = favoriteArea ? "收藏区" : "接收目录";
+  renderFeedData(cleanup ? "正在清理选中文件…" : `正在读取${areaLabel}…`);
+  let message = "";
+  try {
+    if (cleanup) {
+      try {
+        const removed = favoriteArea
+          ? await call("CleanFavoriteData", cleanup.directory, cleanup.files)
+          : await call("CleanReceiveData", cleanup.directory, cleanup.files);
+        toast(`已删除 ${removed} 个本地文件`);
+      } catch (e) {
+        toast("部分或全部文件未能删除: " + errText(e), true);
+      }
+      if (favoriteArea) await refreshFavoriteFlags();
+    }
+    const data = favoriteArea ? await call("FavoriteData") : await call("ReceiveData");
+    if (request === app.receiveDataRequest) app.receiveData = data;
+  } catch (e) {
+    message = `读取${areaLabel}失败: ` + errText(e);
+  } finally {
+    if (request === app.receiveDataRequest) {
+      app.receiveDataBusy = false;
+      app.receiveDataCleaning = false;
+      for (const button of areaButtons) button.disabled = false;
+      renderFeedData(message);
+    }
+  }
+}
+
+async function refreshFavoriteFlags() {
+  const favorites = await call("Favorites");
+  const byID = new Map(favorites.map((r) => [r.id, r]));
+  for (const r of app.feed) {
+    if (r.fav) updateFavoriteView(r, byID.get(r.id));
+  }
+  updateFavBadges();
+  applyFeedFilter();
+  app.miniFeedSig = null;
+  syncMini();
+}
+
+function openFeedData() {
+  $("feedDataBackdrop").hidden = false;
+  refreshFeedData();
+  $("btnCloseFeedData").focus();
+}
+
+function closeFeedData() {
+  $("feedDataBackdrop").hidden = true;
+  $("btnFeedData").focus();
+}
+
 function confirmAction(title, text, okLabel, fn) {
   $("confirmTitle").textContent = title;
   $("confirmText").textContent = text;
@@ -2229,6 +2396,7 @@ async function runConfirm() {
 function closeConfirm() {
   app.confirmFn = null;
   $("confirmBackdrop").hidden = true;
+  if (!$("feedDataBackdrop").hidden) $("btnCloseFeedData").focus();
 }
 
 function showLightbox(src, name, path) {
@@ -2257,13 +2425,15 @@ function switchView(name) {
   $("view-workspace").classList.toggle("active", app.view === "workspace");
   $("view-layout").classList.toggle("active", app.view === "layout");
   if (app.view === "layout") renderLayout();
-  else if (nearBottom()) scrollToBottom();
+  else scheduleTimeline();
 }
 
 // ---------------------------------------------------------------- 静态 UI 绑定
 
 function bindStaticUI() {
   rememberFeedEmptyCopy();
+  $("timeline").addEventListener("scroll", scheduleTimeline, { passive: true });
+  timelineResize.observe($("timeline"));
   document.querySelectorAll(".tabs button").forEach((b) => {
     b.addEventListener("click", () => switchView(b.dataset.view));
   });
@@ -2379,23 +2549,21 @@ function bindStaticUI() {
     }
   };
 
-  // 清屏：只推进 Go 端的「加载基线」，消息一条都不删——更早的消息仍留在本地
-  // 消息库（SQLite）里，随时可以用搜索找回来，收藏也不受影响。
+  // 清屏：只把消息库的显示基线推进到此刻，一条消息都不删（历史仍可被搜索找回）。
   $("btnClearFeed").onclick = () => {
     const visible = app.feed.length;
-    const favCount = app.favs.length;
+    const favCount = app.history.favorites || app.feed.filter((r) => r.fav).length;
     const msg = `清屏只把时间线清到此刻：消息不会删除，之后仍可用搜索找回。\n` +
       `当前显示 ${visible} 条` + (favCount > 0 ? `，收藏 ${favCount} 条不受影响` : "") + "。";
     confirmAction("清屏", msg, "清屏", async () => {
       try {
         const hidden = await call("ClearFeed");
-        clearSearch();
+        if (app.search.q) clearSearch();
         app.feed = [];
         app.recordsSeen.clear();
-        app.lastDate = "";
         await loadHistory();
-        renderFeed();
         updateFavBadges();
+        applyFeedFilter(true);
         syncMini();
         const n = typeof hidden === "number" ? hidden : visible;
         toast(`已清屏：隐藏 ${n} 条消息，历史仍保存在本地消息库`);
@@ -2403,6 +2571,39 @@ function bindStaticUI() {
         toast("清屏失败: " + errText(e), true);
       }
     });
+  };
+  $("btnFeedData").onclick = openFeedData;
+  $("btnCloseFeedData").onclick = closeFeedData;
+  $("btnRefreshFeedData").onclick = () => refreshFeedData();
+  $("feedDataBackdrop").querySelectorAll("[data-data-area]").forEach((b) => {
+    b.onclick = () => {
+      if (app.receiveDataArea === b.dataset.dataArea) return;
+      app.receiveDataArea = b.dataset.dataArea;
+      $("feedDataMinSize").value = "0";
+      refreshFeedData();
+    };
+  });
+  $("feedDataMinSize").onchange = () => renderFeedData();
+  $("feedDataRows").onchange = updateFeedDataSelection;
+  $("feedDataSelectAll").onchange = (e) => {
+    for (const checkbox of $("feedDataRows").querySelectorAll('input[type="checkbox"]')) {
+      checkbox.checked = e.target.checked;
+    }
+    updateFeedDataSelection();
+  };
+  $("btnCleanFeedData").onclick = () => {
+    const data = app.receiveData;
+    if (!data || app.receiveDataBusy) return;
+    const checked = $("feedDataRows").querySelectorAll("input:checked");
+    const files = Array.from(checked, (checkbox) => data.files[Number(checkbox.value)]);
+    if (!files.length) return;
+    const favoriteArea = app.receiveDataArea === "favorite";
+    const description = favoriteArea
+      ? `将永久删除 ${files.length} 个收藏副本，并取消对应消息的收藏。原文件和对端数据不受影响。`
+      : `将永久删除选中的 ${files.length} 个接收文件。收藏副本、时间线记录和对端数据不受影响。`;
+    confirmAction(favoriteArea ? "删除收藏文件" : "删除接收文件", description,
+      "永久删除", () => refreshFeedData({ directory: data.directory, files }));
+    $("btnConfirmCancel").focus();
   };
 
   $("btnCopyPairHint").onclick = () =>
@@ -2439,6 +2640,7 @@ function bindStaticUI() {
   // 任意弹层：点背景关闭（配对弹窗除外——必须明确裁决）
   for (const [id, close] of [
     ["settingsBackdrop", () => ($("settingsBackdrop").hidden = true)],
+    ["feedDataBackdrop", closeFeedData],
     ["confirmBackdrop", closeConfirm],
   ]) {
     $(id).addEventListener("mousedown", (e) => {
@@ -2465,20 +2667,39 @@ function bindStaticUI() {
   // 键盘快捷键
   document.addEventListener("keydown", (e) => {
     const mod = e.ctrlKey || e.metaKey;
+    if (!$("feedDataBackdrop").hidden && $("lightbox").hidden && $("pairBackdrop").hidden) {
+      const confirming = !$("confirmBackdrop").hidden;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (confirming) closeConfirm();
+        else closeFeedData();
+      } else if (e.key === "Tab") {
+        const modal = confirming ? $("confirmBackdrop") : $("feedDataBackdrop");
+        const controls = Array.from(modal.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex='0']"))
+          .filter((control) => control.getClientRects().length);
+        const first = controls[0];
+        const last = controls.at(-1);
+        if (!controls.includes(document.activeElement) || document.activeElement === (e.shiftKey ? first : last)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first)?.focus();
+        }
+      }
+      return;
+    }
     if (mod && e.key.toLowerCase() === "k") {
       e.preventDefault();
       switchView("workspace");
       if (app.ui && app.ui.mode === "mini") $("miniInput").focus();
       else $("composerInput").focus();
-    } else if (mod && e.key === ",") {
-      e.preventDefault();
-      openSettings();
     } else if (mod && e.key.toLowerCase() === "f") {
-      // Ctrl+F：聚焦消息搜索（搜索走本地消息库，不受当前视图限制）
+      // Ctrl+F：聚焦消息搜索（查本地消息库，不受当前视图限制）
       e.preventDefault();
       switchView("workspace");
       $("feedSearch").focus();
       $("feedSearch").select();
+    } else if (mod && e.key === ",") {
+      e.preventDefault();
+      openSettings();
     } else if (mod && e.key.toLowerCase() === "l") {
       e.preventDefault();
       app.logOpen ? closeLogs() : openLogs();
@@ -2500,4 +2721,3 @@ boot().catch((e) => {
   console.error("前端启动失败", e);
   toast("前端启动失败: " + errText(e), true);
 });
-
