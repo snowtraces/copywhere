@@ -35,12 +35,10 @@ try {
 
   <nav class="tabs" role="tablist" aria-label="主视图">
     <button role="tab" id="tab-workspace" data-view="workspace" class="active" aria-selected="true">
-      <span class="tab-idx">01</span>
       <svg class="ic" viewBox="0 0 24 24"><path d="M4 5h16v11H4zM9 20h6M12 16v4"/></svg>
       工作台
     </button>
     <button role="tab" id="tab-layout" data-view="layout" aria-selected="false">
-      <span class="tab-idx">02</span>
       <svg class="ic" viewBox="0 0 24 24"><path d="M3 5h8v14H3zM13 5h8v14h-8z"/></svg>
       屏幕布局
     </button>
@@ -48,14 +46,9 @@ try {
 
   <div class="grow"></div>
 
-  <div class="chips">
-    <span class="chip chip-node" title="本机节点名与地址">
-      <span class="chip-k">本机</span><b id="selfName">—</b><span class="dim" id="selfIP">—</span>
-    </span>
-    <span class="chip" id="syncChip" title="自动同步开关状态">
-      <span class="dot" id="syncDot"></span><span id="syncText">同步中</span>
-    </span>
-  </div>
+  <span class="sync-state" id="syncChip" title="自动同步开关状态">
+    <span class="dot" id="syncDot"></span><span id="syncText">同步中</span>
+  </span>
 
   <div class="top-actions">
     <button class="iconbtn" id="btnMiniMode" title="切换到简约界面（Ctrl+M）" aria-label="切换到简约界面">
@@ -81,7 +74,7 @@ try {
   <aside class="dock" aria-label="设备坞">
     <div class="dock-scroll">
       <section class="dock-section" aria-labelledby="dockSelfHeading">
-        <h2 class="dock-cap" id="dockSelfHeading"><span class="cap-idx" aria-hidden="true">01</span>本机</h2>
+        <h2 class="dock-cap" id="dockSelfHeading">本机</h2>
         <div class="dev-card self">
           <div class="head">
             <div class="avatar" id="selfAvatar" aria-hidden="true">?</div>
@@ -95,7 +88,7 @@ try {
       </section>
 
       <section class="dock-section" aria-labelledby="dockPeersHeading">
-        <h2 class="dock-cap" id="dockPeersHeading"><span class="cap-idx" aria-hidden="true">02</span>在线节点</h2>
+        <h2 class="dock-cap" id="dockPeersHeading">在线节点</h2>
         <!-- 蓝牙式发现：被连接方点「可被发现」开 30s 广播窗口，主动方点「搜索节点」 -->
         <div class="disc-bar">
           <button class="chipbtn" id="btnDiscoverable" title="让附近的 copywhere 在窗口期内搜索到本机（默认 30 秒）">可被发现</button>
@@ -105,8 +98,8 @@ try {
         <div id="peerList" class="peer-list"></div>
         <div class="dock-empty" id="peerEmpty" hidden>
           <span class="empty-bracket" aria-hidden="true">[ ]</span>
-          暂无在线节点<br>
-          点「可被发现」让对端搜到你，<br>或点「搜索节点」找已开启可被发现的设备
+          <strong>暂无在线节点</strong>
+          对端点「可被发现」<br>本机点「搜索节点」
         </div>
       </section>
     </div>
@@ -119,9 +112,10 @@ try {
 
   <section class="space stage active" id="view-workspace" data-file-drop-target role="tabpanel" aria-labelledby="tab-workspace">
     <div class="stage-head">
-      <h1>传输工作台</h1>
-      <span class="sub" id="stageSub">—</span>
-      <span class="grow"></span>
+      <div class="workspace-title">
+        <h1>传输工作台</h1>
+        <div class="sub" id="stageSub">—</div>
+      </div>
       <!-- 消息搜索：直接查本地消息库（SQLite），范围是全部历史消息，含已清屏隐藏的 -->
       <div class="msg-search" role="search">
         <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16.5 16.5L21 21"/></svg>
@@ -158,9 +152,7 @@ try {
           <svg viewBox="0 0 24 24"><path d="M3 12h5l2-5 4 10 2-5h5"/></svg>
         </div>
         <p class="fe-title">还没有传输记录</p>
-        <p class="fe-hint">复制文本 / 截图 / 文件（Ctrl+C）会自动同步到所有在线节点；<br>
-        超过阈值或已暂停时，可在下方输入框 Ctrl+V 手动投送，也可以把文件拖进本窗口。</p>
-        <p class="fe-keys"><kbd>Ctrl</kbd>+<kbd>K</kbd> 聚焦输入 <span class="sep"></span> <kbd>Ctrl</kbd>+<kbd>L</kbd> 运行日志</p>
+        <p class="fe-hint">复制内容可自动同步到在线节点。大文件可拖入窗口手动发送。</p>
       </div>
       <div class="feed-empty" id="favEmpty" hidden>
         <div class="fe-mark" aria-hidden="true">
@@ -192,8 +184,8 @@ try {
           <svg class="ic" viewBox="0 0 24 24"><path d="M21 12l-8 8a5 5 0 0 1-7-7l8-8a4 4 0 0 1 6 6l-8 8a2 2 0 0 1-3-3l7-7"/></svg>
         </button>
         <textarea class="cinput" id="composerInput" rows="1"
-          placeholder="Shift+Enter换行；可直接粘贴文件"
-          aria-label="要发送的文本"></textarea>
+          placeholder="输入消息，或粘贴文件"
+          title="聚焦输入（Ctrl+K）" aria-label="要发送的文本"></textarea>
         <button class="btn primary btn-send" id="btnSend" title="发送文本（Enter）">
           <svg class="ic" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2-6zM12 14l4-4"/></svg>
           发送
@@ -202,7 +194,7 @@ try {
       <div class="composer-hint">
         <span><kbd>Enter</kbd> 发送 <span class="sep"></span> <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</span>
         <span class="grow"></span>
-        <span id="composerHint">拖入文件 / 复制后 Ctrl+V 即投送到在线节点</span>
+        <span id="composerHint">拖入文件即可投送</span>
       </div>
     </div>
 
@@ -324,7 +316,7 @@ try {
     <button class="mini-btn" id="btnMiniAttach" title="选择文件或文件夹" aria-label="选择文件或文件夹">
       <svg class="ic" viewBox="0 0 24 24"><path d="M21 12l-8 8a5 5 0 0 1-7-7l8-8a4 4 0 0 1 6 6l-8 8a2 2 0 0 1-3-3l7-7"/></svg>
     </button>
-    <textarea id="miniInput" rows="1" placeholder="输入文本，回车发送…" aria-label="要发送的文本"></textarea>
+    <textarea id="miniInput" rows="1" placeholder="输入文本，回车发送…" title="聚焦输入（Ctrl+K）" aria-label="要发送的文本"></textarea>
     <button class="mini-btn primary" id="btnMiniSend" title="发送（Enter）" aria-label="发送">
       <svg class="ic" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2-6zM12 14l4-4"/></svg>
     </button>

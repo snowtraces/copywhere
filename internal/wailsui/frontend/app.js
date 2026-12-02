@@ -921,8 +921,6 @@ function applyState(st) {
   if (!st) return;
   app.state = st;
   $("verLabel").textContent = "v" + (st.version || "—");
-  $("selfName").textContent = st.nodeName || "—";
-  $("selfIP").textContent = st.selfIP || "—";
   $("dockSelfName").textContent = st.nodeName || "—";
   $("dockSelfName").title = st.nodeName || "";
   $("dockSelfIP").textContent = st.selfIP || "—";
@@ -972,8 +970,8 @@ function renderSub() {
   const hint = $("composerHint");
   if (hint) {
     hint.textContent = app.peers.length
-      ? `在线 ${app.peers.length} 个节点 · 拖入或复制后 Ctrl+V 即投送`
-      : "暂无在线节点：点「搜索节点」找已开启可被发现的设备，或让对方先点「可被发现」";
+      ? `在线 ${app.peers.length} 个节点将接收`
+      : "等待节点上线";
   }
 }
 
