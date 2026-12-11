@@ -152,17 +152,17 @@ button:focus:not(:focus-visible) { outline: none; }
 
 /* ---------- 顶栏 ---------- */
 .topbar {
-  position: relative; z-index: 20; height: 60px; flex: none;
-  display: flex; align-items: center; gap: 16px; padding: 0 16px;
+  position: relative; z-index: 20; height: 48px; flex: none;
+  display: flex; align-items: center; gap: 12px; padding: 0 12px;
   background: var(--bg); border-bottom: 1px solid var(--border);
 }
-.brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .brand .mark {
-  width: 32px; height: 32px; flex: none; display: grid; place-items: center;
+  width: 28px; height: 28px; flex: none; display: grid; place-items: center;
   background: var(--accent); color: var(--accent-ink);
   border-radius: 2px;
 }
-.brand .mark svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7; }
+.brand .mark svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; }
 .brand b { font-size: 13.5px; letter-spacing: 1.8px; text-transform: uppercase; white-space: nowrap; }
 .brand .ver {
   font-size: 10.5px; color: var(--dim); white-space: nowrap;
@@ -188,7 +188,7 @@ button:focus:not(:focus-visible) { outline: none; }
 
 .top-actions { display: flex; align-items: center; gap: 4px; }
 .iconbtn {
-  width: var(--control-size); height: var(--control-size); display: grid; place-items: center;
+  width: 28px; height: 28px; display: grid; place-items: center;
   padding: 0; color: var(--dim);
   position: relative; flex: none; border: 1px solid transparent;
   transition: var(--control-transition);

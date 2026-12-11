@@ -6,6 +6,7 @@ import * as wails from "/wails/runtime.js";
 
 const SVC = "copywhere/internal/wailsui.Service";
 const call = (method, ...args) => wails.Call.ByName(`${SVC}.${method}`, ...args);
+const FEED_TEXT_MAX = 1 << 20;
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
