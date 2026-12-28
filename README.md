@@ -73,7 +73,8 @@
 命令行也用**同一个 exe**：窗口实例在跑时经本机命名管道委派给它执行并等待结果；
 脚本取输出请用管道（`copywhere.exe nodes | Out-File n.txt`），不要用 `>`。
 需要系统 WebView2 运行时（Windows 10 1803+ / Windows 11 一般已预装；缺失时请安装
-Microsoft Edge WebView2 Runtime）。
+Microsoft Edge WebView2 Runtime）；消息库使用 Windows 自带的 `winsqlite3.dll`，
+不随程序附带 SQLite DLL。
 
 ### 从源码构建
 
@@ -84,8 +85,8 @@ git clone <本仓库>
 cd copywhere
 
 # 发布构建（唯一产物：GUI 子系统，双击不弹控制台）
-$v = "v0.7.0"
-go build -trimpath -ldflags "-s -w -H windowsgui -X copywhere/internal/app.Version=$v -X main.buildFlavor=gui" `
+$v = "v0.7.1"
+go build -trimpath -tags production -ldflags "-s -w -H windowsgui -X copywhere/internal/app.Version=$v -X main.buildFlavor=gui" `
   -o copywhere-$v-windows-amd64.exe ./cmd/copywhere
 
 # 开发调试构建（控制台子系统，便于看日志；不发布）
@@ -426,8 +427,8 @@ gofmt -l .   # 输出应为空
   识别中再次按快捷键会被忽略；结果会输入到识别结束时的前台窗口，管理员权限窗口可能因
   UIPI 无法注入；主窗口内 F10 不再激活系统菜单（本窗口没有原生菜单）。
   仅做纯标点/符号过滤，不做标点修复、润色或敏感词过滤；详见 [docs/speech.md](docs/speech.md)。
-- **历史记录**：时间线与收藏统一存在 `~/.copywhere/messages.db`（SQLite，纯 Go 实现、
-  不需要 CGO）。**不设条数上限、没有任何自动裁剪**，消息只增不删。工作台一次只渲染最近
+- **历史记录**：时间线与收藏统一存在 `~/.copywhere/messages.db`（SQLite，使用 Windows 自带的
+  `winsqlite3.dll`，不需要 CGO，也不附带 SQLite DLL）。**不设条数上限、没有任何自动裁剪**，消息只增不删。工作台一次只渲染最近
   400 条，**「清屏」只把显示基线推进到当前时刻、不删除任何消息**：更早的消息仍留在库里，
   用工作台的「搜索」随时能找回来，收藏也不受影响。界面上不提供清理入口——真要回收磁盘，
   退出程序后手工删除 `messages.db` 即可（注意会连同收藏一起清掉；接收目录里的文件不受影响）。

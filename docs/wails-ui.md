@@ -204,8 +204,10 @@ internal/record/
 
 ## 5.1 消息与收藏的存储（SQLite）
 
-时间线与收藏统一落在 `~/.copywhere/messages.db`（SQLite，驱动 `modernc.org/sqlite`，
-**纯 Go、不需要 CGO**，交叉编译与单文件分发不受影响）。早期版本用 `feed.json` /
+时间线与收藏统一落在 `~/.copywhere/messages.db`（SQLite，通过 `internal/store/winsqlite3_windows.go`
+复用 Windows 自带的 `winsqlite3.dll`，**不需要 CGO，也不随包分发 SQLite DLL**；仍单文件）。
+驱动连接时设置 `journal_mode=WAL`、`busy_timeout=5000`、`synchronous=NORMAL`。
+早期版本用 `feed.json` /
 `favorites.json` 两份 JSON 维护，每次变更都要重写整份文件，收藏还要另存一份记录副本靠
 ID 关联；改为单表 `messages`（`fav` 列即收藏）后这两个问题同时消失。
 
@@ -271,16 +273,20 @@ ID 关联；改为单表 `messages`（`fav` 列即收藏）后这两个问题同
 运行时。Wails 依赖固定为 `github.com/wailsapp/wails/v3 v3.1.0`，Windows 构建不需要 CGO。
 v0.6.0 发布构建实测 13,321,216 B（v0.4.0 基线 9,192,448 B，+3.9 MiB：Wails 运行时、
 WebView2 宿主与 v0.5.0 新增的 IPC/右键菜单代码，不含系统 WebView2 本身）。
-引入 SQLite 消息库后（`modernc.org/sqlite` 纯 Go 引擎）发布构建实测 17,665,536 B，
-比 v0.6.5 的 13,559,808 B 多约 3.9 MiB——这是"不依赖 CGO、仍是单文件"的代价；
-SQLite 引擎只编译进二进制，运行时没有额外的 DLL 或安装步骤。
+v0.7.0 引入 SQLite 消息库时曾内嵌 `modernc.org/sqlite` 纯 Go 引擎，发布构建实测
+17,930,752 B（比 v0.6.5 的 13,559,808 B 多约 4.1 MiB）。此后改成复用 Windows 自带的
+`winsqlite3.dll`，仅替换驱动后（尚未启用 `production` 标签）构建为 14,167,040 B（减少 3,763,712 B，约 3.6 MiB），
+不再把 SQLite 引擎编译进二进制；仍需系统原有组件，不需要随包附带 DLL 或安装步骤。
+发布构建再启用 `-tags production`，改用 Wails 生产版前端运行时并裁掉
+`runtime.debug.js` 等开发辅助代码，进一步降到 13,590,016 B（再省 577,024 B）。
 
 发布产物是**一个** GUI 子系统 exe（双击不弹控制台），命令行也用同一个 exe：
 
 ```powershell
 # 主产物（唯一发布文件）
-go build -trimpath -ldflags "-s -w -H windowsgui -X copywhere/internal/app.Version=v0.6.4 -X main.buildFlavor=gui" `
-  -o copywhere-v0.6.4-windows-amd64.exe ./cmd/copywhere
+$v = "v0.7.1"
+go build -trimpath -tags production -ldflags "-s -w -H windowsgui -X copywhere/internal/app.Version=$v -X main.buildFlavor=gui" `
+  -o copywhere-$v-windows-amd64.exe ./cmd/copywhere
 
 # 开发调试构建（控制台子系统，便于看日志；不发布）
 go build -o copywhere-dev.exe ./cmd/copywhere

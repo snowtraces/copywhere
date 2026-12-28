@@ -16,6 +16,7 @@ gh CLI（仅创建 GitHub Release 需要；也可用 `GH_TOKEN` 环境变量替�
 
 ```powershell
 go build ./...                 # 编译
+go build -tags production ./... # 发布标签下的编译
 go test ./...                  # 全部单元测试
 go vet -unsafeptr=false ./...  # 静态检查（unsafeptr 关闭原因见 internal/clip 包注释）
 gofmt -l .                     # 格式检查，输出应为空
@@ -38,6 +39,8 @@ goversioninfo -o cmd/copywhere/rsrc_windows_amd64.syso cmd/copywhere/versioninfo
 `%AppData%\copywhere\dll` 的 DLL，并把 SenseVoice 模型保存在
 `%AppData%\copywhere\models\SenseVoice-Small`。语音输入的状态机、固定模型 revision/SHA-256、
 圆形提示层与限制见 [speech.md](speech.md)。
+消息库直接复用 Windows 自带的 `winsqlite3.dll`（Windows 10 1803+ / 11 的系统目录），
+发布包不附带 SQLite DLL。
 窗口实例在跑时经命名管道委派给它执行并等待结果，没有实例时进程内独立执行。
 脚本取输出请用管道（`| Out-File`），不要用 `>`。可选的第二个产物是控制台子系统版本，
 供需要 `>` 重定向或裸退出码的脚本使用。
@@ -46,10 +49,13 @@ goversioninfo -o cmd/copywhere/rsrc_windows_amd64.syso cmd/copywhere/versioninfo
 $v = "vX.Y.Z"   # 与 CHANGELOG / git tag 保持一致
 
 # 主产物：GUI 子系统（不要加控制台，否则双击会闪黑框）
-go build -trimpath -ldflags "-s -w -H windowsgui -X copywhere/internal/app.Version=$v -X main.buildFlavor=gui" `
+go build -trimpath -tags production -ldflags "-s -w -H windowsgui -X copywhere/internal/app.Version=$v -X main.buildFlavor=gui" `
   -o copywhere-$v-windows-amd64.exe ./cmd/copywhere
 
 ```
+
+`-tags production` 会让 Wails 使用生产版前端运行时并裁掉 `runtime.debug.js` 与开发辅助代码，
+比不带该标签的构建小约 0.56 MB；发布主产物必须带它。
 
 发布前在 PowerShell 里实测：
 
