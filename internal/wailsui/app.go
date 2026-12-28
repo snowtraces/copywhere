@@ -172,6 +172,8 @@ func Run(opts RunOptions) error {
 			DisableFramelessWindowDecorations: true,
 		},
 	})
+	// 单独 Alt 在主窗口聚焦时会进入 Win32 系统菜单循环、卡住语音回填。
+	suppressNativeMenuForAltHotkey(win)
 	voiceWin := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name: "speech-hint", Title: "语音输入", Width: speechOverlaySize, Height: speechOverlaySize,
 		Frameless: true, DisableResize: true, AlwaysOnTop: true, Hidden: true,
