@@ -37,9 +37,16 @@ internal/wailsui/
   window.go            # 窗口控制器：切模式/置顶/吸边收起/尺寸与偏好持久化
   window_style_windows.go # 吸边图标所需的原生样式位（去标题栏、拖动松手检测）
   window_style_other.go   # 非 Windows 空实现
+  speech.go            # SenseVoice 资源下载/校验与离线识别（Windows）
+  speech_runtime.go    # 语音开关/快捷键原子快照、后台资源准备
+  speech_hotkey.go     # 纯修饰键/ Ctrl+Space 全局快捷键状态机
+  speech_overlay.go    # 浮层 DPI 定位（96 DIP，右下各 100 DIP）
+  speech_text.go       # 识别文本输出前的空白/纯标点预处理
+  native_menu.go       # 主窗口 F10 占位绑定，拦截纯 Alt 系统菜单循环
+  speech_other.go      # 非 Windows 占位
   util.go              # 图片预览白名单 / base64
   activate_windows.go  # 二次启动兜底：枚举窗口 + 校验同 exe 名后唤回
-  frontend/            # index.html + app.css + app.js（go:embed）
+  frontend/            # index.html + app.css + app.js + speech-overlay.html（go:embed）
 internal/panel/
   bus.go               # 事件总线（日志/记录/进度/配对请求）
   config_apply.go      # ApplyConfig：设置页唯一入口（校验 + 落盘 + 热更新）
@@ -217,6 +224,27 @@ ID 关联；改为单表 `messages`（`fav` 列即收藏）后这两个问题同
 | 降级 | 数据库打不开时只记日志，本次运行退化成"仅内存"，收发与展示不受影响（此时搜索/收藏返回明确错误） |
 
 
+## 5.2 语音输入与圆形提示层
+
+「设置 → 语音输入」启用后，按住配置的快捷键即可录音，松开后由本机 SenseVoice-Small 离线识别，
+并输入当前焦点窗口。主要设计：
+
+- **独立圆形浮层**：`speech-hint` 是 96 DIP 的透明、无边框、置顶、不激活窗口；按光标所在
+  显示器的缩放比换算物理像素，定位在右下角并距右边/底边各 100 DIP。先去标题栏样式再设正方形，
+  用椭圆 `SetWindowRgn` 裁成圆形，避免旧版 131×84 横椭圆/被屏幕裁切。
+- **录音与状态**：`speech-overlay.html` 用 `getUserMedia` + `ScriptProcessorNode` 采集单声道
+  音频，用 `AnalyserNode` 驱动 5 根波形条；状态为准备中 / 准备录音 / 录音 / 识别中 / 错误。
+- **快捷键不冲突**：Ctrl/Shift/Alt 不 consume，160ms 单独按住确认；其他键或鼠标操作会取消。
+  Ctrl+Space 是显式组合键，只拦本次 Space。主窗口注册无操作 F10 本地绑定，防止纯 Alt 触发
+  Win32 系统菜单循环而卡住回填。
+- **本地资源**：模型固定 ModelScope revision 与 SHA-256、DLL 归档校验 SHA-256；按需下载到
+  `%AppData%\copywhere`，后台准备不阻塞保存，失败可重试。识别完成后临时 WAV 删除，文本经
+  `TrimSpace` 后若只含标点/符号则跳过注入。
+- 已知限制：识别非流式且同一时刻只处理一轮；识别中再次按键被忽略；管理员窗口可能受 UIPI 限制。
+
+完整状态机、资源表、事件/绑定接口与验证矩阵见 [speech.md](speech.md)。
+
+
 ## 6. 界面预览
 
 工作台（对话式时间线、设备坞、实时进度、日志角标）：
@@ -341,4 +369,3 @@ copywhere.exe wails -config .\smoke-config.json -smoke 8s
    桌面下可能看到极短的重绘延迟；标准界面与简约面板都用不透明 CSS 背景，观感不受影响。
 11. **吸边图标没有右键菜单**：收起/置顶/回标准界面等入口都在简约面板头上（图标本身只
    响应点击展开与按住拖动）。
-

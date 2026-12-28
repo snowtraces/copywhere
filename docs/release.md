@@ -36,7 +36,8 @@ goversioninfo -o cmd/copywhere/rsrc_windows_amd64.syso cmd/copywhere/versioninfo
 发布主产物是**一个** GUI 子系统 exe（双击不弹控制台）；命令行也用同一个 exe。
 默认关闭语音输入时不加载或下载 sherpa-onnx DLL；开启后程序动态加载下载到
 `%AppData%\copywhere\dll` 的 DLL，并把 SenseVoice 模型保存在
-`%AppData%\copywhere\models\SenseVoice-Small`。
+`%AppData%\copywhere\models\SenseVoice-Small`。语音输入的状态机、固定模型 revision/SHA-256、
+圆形提示层与限制见 [speech.md](speech.md)。
 窗口实例在跑时经命名管道委派给它执行并等待结果，没有实例时进程内独立执行。
 脚本取输出请用管道（`| Out-File`），不要用 `>`。可选的第二个产物是控制台子系统版本，
 供需要 `>` 重定向或裸退出码的脚本使用。
