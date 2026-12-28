@@ -360,14 +360,21 @@ func (s *Service) RecognizeSpeech(audioBase64 string) (string, error) {
 		return "", err
 	}
 	modelDir := filepath.Join(root, "models", "SenseVoice-Small")
-	return runSenseVoice(filepath.Join(root, "dll"), filepath.Join(modelDir, "model.int8.onnx"), filepath.Join(modelDir, "tokens.txt"), wavPath)
+	s.mu.Lock()
+	preprocess := s.cfg.SpeechPreprocessOn()
+	s.mu.Unlock()
+	return runSenseVoice(filepath.Join(root, "dll"), filepath.Join(modelDir, "model.int8.onnx"), filepath.Join(modelDir, "tokens.txt"), wavPath, preprocess)
 }
 
-func runSenseVoice(dllDir, modelPath, tokensPath, wavPath string) (string, error) {
+func runSenseVoice(dllDir, modelPath, tokensPath, wavPath string, preprocess bool) (string, error) {
 	wave, err := readPCM16WAV(wavPath)
 	if err != nil {
 		return "", err
 	}
+	// 录音按设备原始采样率送入：重采样与抗混叠、去直流、轻声响度归一等预处理
+	// 都在 Go 侧完成，避免浏览器直接丢弃样本造成混叠，也让 DSP 可被单元测试验证。
+	// 设置页关闭后走旧链路（最近邻重采样、不归一），便于 A/B 对比实际识别效果。
+	wave = prepareSpeechForRecognizer(wave, preprocess)
 	sherpaCallMu.Lock()
 	defer sherpaCallMu.Unlock()
 	if err := windows.SetDllDirectory(dllDir); err != nil {

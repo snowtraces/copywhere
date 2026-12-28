@@ -77,6 +77,13 @@ func ApplyConfig(core Core, cfg *config.Config, cfgPath string, in map[string]an
 			cfg.SpeechHotkey = sv
 		}
 	}
+	if v, ok := in["speech_preprocess"]; ok {
+		if bv, ok := v.(bool); ok {
+			cfg.SpeechPreprocess = &bv
+		} else {
+			errs = append(errs, "speech_preprocess 需要布尔值")
+		}
+	}
 	// 资源管理器右键菜单：开关即注册/注销（HKCU 项），失败则整体不落盘
 	oldShellMenu := cfg.ShellMenu
 	shellMenuChanged := false

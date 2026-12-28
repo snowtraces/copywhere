@@ -109,29 +109,30 @@ type PairedNode struct {
 
 // Settings 是设置页的完整可编辑视图。
 type Settings struct {
-	NodeName      string `json:"nodeName"`
-	ReceiveDir    string `json:"receiveDir"`
-	MaxAutoCopyMB int64  `json:"maxAutoCopyMB"`
-	AutoPaste     bool   `json:"autoPaste"`
-	TextSync      bool   `json:"textSync"`
-	SpeechInput   bool   `json:"speechInput"`
-	SpeechHotkey  string `json:"speechHotkey"`
-	KVMEnabled    bool   `json:"kvmEnabled"`
-	KVMTouchpad   bool   `json:"kvmTouchpad"`
-	KVMTouchSpeed int    `json:"kvmTouchSpeed"`
-	KVMMoveMs     int    `json:"kvmMoveMs"`
-	KVMReflowMs   int    `json:"kvmReflowMs"`
-	KVMSpeedPct   int    `json:"kvmSpeedPct"`
-	KVMLeft       string `json:"kvmLeft"`
-	KVMRight      string `json:"kvmRight"`
-	KVMEdgeDZ     int    `json:"kvmEdgeDZ"`
-	ShellMenu     bool   `json:"shellMenu"`
-	DiscoveryPort int    `json:"discoveryPort"`
-	TransferPort  int    `json:"transferPort"`
-	KVMPort       int    `json:"kvmPort"`
-	AnnounceSec   int    `json:"announceSec"`
-	PeerTTLSec    int    `json:"peerTTLSec"`
-	ConfigPath    string `json:"configPath"`
+	NodeName         string `json:"nodeName"`
+	ReceiveDir       string `json:"receiveDir"`
+	MaxAutoCopyMB    int64  `json:"maxAutoCopyMB"`
+	AutoPaste        bool   `json:"autoPaste"`
+	TextSync         bool   `json:"textSync"`
+	SpeechInput      bool   `json:"speechInput"`
+	SpeechHotkey     string `json:"speechHotkey"`
+	SpeechPreprocess bool   `json:"speechPreprocess"`
+	KVMEnabled       bool   `json:"kvmEnabled"`
+	KVMTouchpad      bool   `json:"kvmTouchpad"`
+	KVMTouchSpeed    int    `json:"kvmTouchSpeed"`
+	KVMMoveMs        int    `json:"kvmMoveMs"`
+	KVMReflowMs      int    `json:"kvmReflowMs"`
+	KVMSpeedPct      int    `json:"kvmSpeedPct"`
+	KVMLeft          string `json:"kvmLeft"`
+	KVMRight         string `json:"kvmRight"`
+	KVMEdgeDZ        int    `json:"kvmEdgeDZ"`
+	ShellMenu        bool   `json:"shellMenu"`
+	DiscoveryPort    int    `json:"discoveryPort"`
+	TransferPort     int    `json:"transferPort"`
+	KVMPort          int    `json:"kvmPort"`
+	AnnounceSec      int    `json:"announceSec"`
+	PeerTTLSec       int    `json:"peerTTLSec"`
+	ConfigPath       string `json:"configPath"`
 }
 
 type SpeechAssetStatus struct {
@@ -630,29 +631,30 @@ func (s *Service) Settings() Settings {
 	s.cfg.LayoutMu.Lock()
 	defer s.cfg.LayoutMu.Unlock()
 	return Settings{
-		NodeName:      s.cfg.NodeName,
-		ReceiveDir:    s.cfg.ReceiveDir,
-		MaxAutoCopyMB: s.cfg.MaxAutoCopyMB,
-		AutoPaste:     s.cfg.AutoPaste,
-		TextSync:      s.cfg.TextSync,
-		SpeechInput:   s.cfg.SpeechInput,
-		SpeechHotkey:  speechHotkeyValue(s.cfg.SpeechHotkey),
-		KVMEnabled:    s.cfg.KVMOn(),
-		KVMTouchpad:   s.cfg.KVMTouchpadOn(),
-		KVMTouchSpeed: s.cfg.KVMTouchpadSpeedPct(),
-		KVMMoveMs:     s.cfg.KVMMoveMs,
-		KVMReflowMs:   s.cfg.KVMReflowMs,
-		KVMSpeedPct:   s.cfg.KVMSpeedPct,
-		KVMLeft:       s.cfg.KVMLeft,
-		KVMRight:      s.cfg.KVMRight,
-		KVMEdgeDZ:     s.cfg.KVMEdgeDeadZone(),
-		ShellMenu:     s.cfg.ShellMenuOn(),
-		DiscoveryPort: s.cfg.DiscoveryPort,
-		TransferPort:  s.cfg.TransferPort,
-		KVMPort:       s.cfg.KVMPort,
-		AnnounceSec:   s.cfg.AnnounceSec,
-		PeerTTLSec:    s.cfg.PeerTTLSec,
-		ConfigPath:    s.cfgPath,
+		NodeName:         s.cfg.NodeName,
+		ReceiveDir:       s.cfg.ReceiveDir,
+		MaxAutoCopyMB:    s.cfg.MaxAutoCopyMB,
+		AutoPaste:        s.cfg.AutoPaste,
+		TextSync:         s.cfg.TextSync,
+		SpeechInput:      s.cfg.SpeechInput,
+		SpeechHotkey:     speechHotkeyValue(s.cfg.SpeechHotkey),
+		SpeechPreprocess: s.cfg.SpeechPreprocessOn(),
+		KVMEnabled:       s.cfg.KVMOn(),
+		KVMTouchpad:      s.cfg.KVMTouchpadOn(),
+		KVMTouchSpeed:    s.cfg.KVMTouchpadSpeedPct(),
+		KVMMoveMs:        s.cfg.KVMMoveMs,
+		KVMReflowMs:      s.cfg.KVMReflowMs,
+		KVMSpeedPct:      s.cfg.KVMSpeedPct,
+		KVMLeft:          s.cfg.KVMLeft,
+		KVMRight:         s.cfg.KVMRight,
+		KVMEdgeDZ:        s.cfg.KVMEdgeDeadZone(),
+		ShellMenu:        s.cfg.ShellMenuOn(),
+		DiscoveryPort:    s.cfg.DiscoveryPort,
+		TransferPort:     s.cfg.TransferPort,
+		KVMPort:          s.cfg.KVMPort,
+		AnnounceSec:      s.cfg.AnnounceSec,
+		PeerTTLSec:       s.cfg.PeerTTLSec,
+		ConfigPath:       s.cfgPath,
 	}
 }
 

@@ -78,8 +78,9 @@ F10 原本没有业务用途。
 - `AudioContext` + `ScriptProcessorNode(4096,1,1)` 收集 `Float32Array` 输入块；
   不播放录音，只把无声音频输出到 destination 以驱动节点。
 - `AnalyserNode(fftSize=256)` 取时域数据算 RMS，驱动波形条高度；无声音时仍有轻微呼吸。
-- 松开后停止轨道、断开节点并关闭 `AudioContext`；把采样近邻重采样为 16 kHz，
-  编码为 16 位单声道 PCM WAV，再 base64 交给 Go 的 `RecognizeSpeech`。
+- 松开后停止轨道、断开节点并关闭 `AudioContext`；保留 `AudioContext` 的**设备原始采样率**
+  编码为 16 位单声道 PCM WAV，再 base64 交给 Go 的 `RecognizeSpeech`。浏览器不做重采样，
+  避免最近邻抽样把 8 kHz 以上的高频噪声混叠折回语音频段。
 - 每次开始创建独立 attempt 对象，异步回调通过对象身份与 `generation` 记号避免
   「已取消但迟到的结果」污染下一轮；取消时先取消动画帧，再释放所有音频资源。
 - 当前一次只允许一个识别任务：`processing` 期间再次按快捷键不会开始新录音（见已知限制）。
@@ -103,7 +104,7 @@ F10 原本没有业务用途。
 
 | 接口 | 作用 |
 | --- | --- |
-| `SaveSettings({speech_input, speech_hotkey})` | 校验、落盘并刷新原子快照；开启后后台准备资源，立即返回 |
+| `SaveSettings({speech_input, speech_hotkey, speech_preprocess})` | 校验、落盘并刷新原子快照；开启后后台准备资源，立即返回 |
 | `SpeechAssetsStatus()` | 返回 `{enabled, modelReady, modelBytes, dllReady, dllFiles, dllBytes}` |
 | `PrepareSpeechAssets()` | 串行准备模型、词表与 DLL（状态页/`RecognizeSpeech` 共用） |
 | `RecognizeSpeech(base64Wav)` | 检查开关与资源，解码临时 WAV，调用 SenseVoice，返回原始文本 |
@@ -121,6 +122,20 @@ F10 原本没有业务用途。
 
 - `RecognizeSpeech` 将 base64 解码为 WAV，写到 `%TEMP%\copywhere-speech-<unixnano>.wav`，
   `defer os.Remove` 保证结束后删除；不保存任何录音或转写历史。
+- `runSenseVoice` 先调用 `preprocessSpeechWave`（`speech_audio.go`）做识别前音频预处理，
+  输出始终为 16 kHz 单声道；正常响度音频不会被衰减，数字静音保持静音。设置页
+  「语音输入 → 识别前音频预处理」默认开启，对应 `speech_preprocess=true`；关闭时
+  `prepareSpeechForRecognizer` 走旧链路：最近邻抽样到 16 kHz、不做滤波或响度归一，
+  仅用于关闭/开启对比，下一次录音生效。旧版 `config.json` 没有该字段时默认开启。
+  1. **去直流与低频**：先在原始采样率上减去均值，再过 30 Hz 一阶高通（DC blocker），
+     去掉直流偏置、话筒隆隆声与超低频噪声。
+  2. **带限重采样**：Hann 窗 sinc 插值到 16 kHz（半径 24 个输入样本、1024 个分数相位，
+     截止频率为 `0.9 × min(1, 目标/源采样率) × Nyquist`），下采样前先低通抗混叠；
+     16 kHz 输入原样复制，不改写调用方切片。
+  3. **语音段响度归一**：按 20 ms 帧计算 RMS，只统计不低于最响帧约 −12 dB 且高于
+      `-66 dBFS` 绝对门限的活动帧，把有效语音 RMS 向约 `-20 dBFS`（0.10）的目标提升；
+     最大增益约 `+24 dB`，并受 `0.96` 峰值上限约束（不削波、不用软失真）。已经足够响的
+     输入、数字静音与极低电平底噪不放大；它不是动态压缩、噪声门或降噪器。
 - `runSenseVoice` 在 `sherpaCallMu` 下用 `SetDllDirectory` 加载
   `onnxruntime.dll`、`sherpa-onnx-c-api.dll`，通过 `LoadDLL`/`FindProc` 调用
   `SherpaOnnxCreateOfflineRecognizer` 等 C API；模型、词表路径与配置布局对应
@@ -192,7 +207,10 @@ F10 原本没有业务用途。
 - **非流式 + 单任务**：识别中再次按快捷键会被忽略，不会排队或并行；长语音的首字延迟随音频长度增加。
 - **焦点目标**：文本在识别结束时注入到当时的前台窗口；识别期间切换窗口会把文本写到新窗口。
 - **首次下载 ~250 MB**，需要网络；当前没有离线安装包/手动指定模型目录的 UI。
-- 重采样为简单的近邻抽样（16 kHz 单声道）；复杂噪声、方言/口音和多说话人没有特殊优化。
+- 音频前端只有确定性的去直流、带限重采样与语音段响度归一，没有神经网络降噪、去混响或
+  动态压缩；杂音很强、混响明显、方言/口音和多说话人仍没有特殊优化。浏览器侧继续使用
+  `echoCancellation`、`noiseSuppression`、`autoGainControl`，不做额外谱减或噪声门，
+  避免损伤轻声辅音。
 - 为让单独 Alt 不触发系统菜单，主窗口内 F10 不再作为菜单激活键（本就是无原生菜单的 frameless UI）。
 - 语音文本仅做空白/纯标点过滤，不做标点修复、润色或敏感词过滤。
 
@@ -202,6 +220,8 @@ F10 原本没有业务用途。
 
 - `speech_hotkey_test.go`：Shift 单击/组合取消/先按键再 Shift、Shift+鼠标、Ctrl+Space 精确触发、重置取消。
 - `speech_overlay_test.go`：各 DPI/负坐标/缺省 scale 的 `placeSpeechOverlay` 与右下 100 DIP 约束。
+- `speech_audio_test.go`：重采样通带增益、10 kHz 抗混叠抑制、16 kHz 原样复制；
+  去直流、轻声归一、数字静音与尖峰保护；48 kHz 轻声输入端到端电平。
 - `speech_runtime_test.go`：原子快照读取不被配置锁阻塞、保存判空/刷新、资源后台准备不阻塞保存与失败后重试。
 - `speech_integrity_windows_test.go`：SHA-256 校验、错误内容不覆盖旧文件、缓存随 size/mtime 失效、固定 revision。
 - `speech_text_test.go`：纯标点/符号丢弃、有效文本 trim 后注入。

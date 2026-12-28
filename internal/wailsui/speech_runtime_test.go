@@ -1,10 +1,14 @@
 package wailsui
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
 	"sync"
 	"testing"
 	"time"
+
+	"copywhere/internal/config"
 )
 
 func TestSpeechRuntimeSnapshotReadsWithoutConfigMutex(t *testing.T) {
@@ -47,6 +51,38 @@ func TestSaveSettingsRefreshesSpeechRuntimeSnapshot(t *testing.T) {
 	}
 	if got := s.SpeechHotkey(); got != "ctrl_space" {
 		t.Fatalf("保存后的快捷键 = %q，期望 ctrl_space", got)
+	}
+}
+
+func TestSpeechPreprocessSettingDefaultsOnAndCanBeToggled(t *testing.T) {
+	s, _, cfg := newTestService(t)
+	if !s.Settings().SpeechPreprocess || !cfg.SpeechPreprocessOn() {
+		t.Fatal("语音音频预处理默认应开启")
+	}
+
+	if err := s.SaveSettings(map[string]any{"speech_preprocess": false}); err != nil {
+		t.Fatalf("关闭音频预处理: %v", err)
+	}
+	if s.Settings().SpeechPreprocess || cfg.SpeechPreprocessOn() {
+		t.Fatal("保存 speech_preprocess=false 后设置页与运行时配置都应关闭")
+	}
+	data, err := os.ReadFile(cfg.Path)
+	if err != nil {
+		t.Fatalf("读取落盘配置: %v", err)
+	}
+	var onDisk config.Config
+	if err := json.Unmarshal(data, &onDisk); err != nil {
+		t.Fatalf("解析落盘配置: %v", err)
+	}
+	if onDisk.SpeechPreprocessOn() {
+		t.Fatal("关闭音频预处理应落盘到 config.json")
+	}
+
+	if err := s.SaveSettings(map[string]any{"speech_preprocess": true}); err != nil {
+		t.Fatalf("重新开启音频预处理: %v", err)
+	}
+	if !s.Settings().SpeechPreprocess || !cfg.SpeechPreprocessOn() {
+		t.Fatal("再次保存开启后应恢复音频预处理")
 	}
 }
 

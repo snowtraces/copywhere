@@ -1,6 +1,8 @@
 package wailsui
 
 import (
+	"os"
+	"strings"
 	"testing"
 
 	"copywhere/internal/input"
@@ -52,6 +54,27 @@ func TestSpeechOverlayPlacementUsesDisplayScale(t *testing.T) {
 					got.X, got.Y, got.Size, tc.wantX, tc.wantY, tc.wantLen)
 			}
 		})
+	}
+}
+
+func TestSpeechOverlaySendsDeviceRateForBackendPreprocessing(t *testing.T) {
+	raw, err := os.ReadFile("frontend/speech-overlay.html")
+	if err != nil {
+		t.Fatalf("读取 speech-overlay.html: %v", err)
+	}
+	html := string(raw)
+	for _, want := range []string{
+		"autoGainControl: true",
+		"const wav = encodeWav(samples, rate);",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("语音浮层缺少预处理链路约定: %s", want)
+		}
+	}
+	// 前端最近邻抽样会把 >8 kHz 的高频噪声折回语音频段；重采样统一由 Go 侧
+	// 带限 sinc 完成（见 speech_audio.go），浮层不能再偷偷做一次抽取。
+	if strings.Contains(html, "function resample(") || strings.Contains(html, "resample(samples") {
+		t.Fatal("speech-overlay.html 仍在前端重采样，会绕过 Go 侧抗混叠处理")
 	}
 }
 

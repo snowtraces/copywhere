@@ -137,3 +137,26 @@ func TestFrontendVersionLabelDoesNotDoublePrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestSpeechPreprocessToggleWired(t *testing.T) {
+	jsRaw, err := os.ReadFile("frontend/app.js")
+	if err != nil {
+		t.Fatalf("读取 app.js: %v", err)
+	}
+	htmlRaw, err := os.ReadFile("frontend/index.html")
+	if err != nil {
+		t.Fatalf("读取 index.html: %v", err)
+	}
+	js, html := string(jsRaw), string(htmlRaw)
+	if !strings.Contains(html, `id="cfgSpeechPreprocess"`) {
+		t.Fatal("设置页缺少识别前音频预处理开关")
+	}
+	for _, want := range []string{
+		`$("cfgSpeechPreprocess").checked = s.speechPreprocess !== false;`,
+		`setIf("speech_preprocess", $("cfgSpeechPreprocess").checked, s.speechPreprocess !== false);`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js 缺少音频预处理开关接线: %s", want)
+		}
+	}
+}

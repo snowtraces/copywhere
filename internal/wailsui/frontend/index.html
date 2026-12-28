@@ -388,6 +388,10 @@ try {
           <label class="switch"><input type="checkbox" id="cfgSpeechInput"><span class="knob"></span><span>启用语音输入工具条</span></label>
         </div>
         <label class="field speech-hotkey"><span class="field-label">按住触发键</span><select id="cfgSpeechHotkey"><option value="ctrl">Ctrl</option><option value="shift">Shift</option><option value="ctrl_space">Ctrl + Space</option><option value="alt">Alt</option></select><span class="field-hint">单独按住开始录音，松开识别；与其他键或鼠标组合时不会触发</span></label>
+        <div class="field-row">
+          <label class="switch"><input type="checkbox" id="cfgSpeechPreprocess"><span class="knob"></span><span>识别前音频预处理（抗混叠 + 轻声增强）</span></label>
+        </div>
+        <span class="field-hint speech-hint">开启：去直流、带限重采样到 16 kHz，并按有效语音 RMS 提升小声录音；关闭：恢复旧版最近邻重采样且不做响度归一，便于对比实际识别效果。下次录音生效。</span>
         <div class="speech-assets">
           <div class="speech-asset-row">
             <span class="speech-asset-name">SenseVoice-Small 模型</span>
