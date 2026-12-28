@@ -29,7 +29,6 @@ import (
 	"copywhere/internal/clip"
 	"copywhere/internal/config"
 	"copywhere/internal/discovery"
-	"copywhere/internal/input"
 	"copywhere/internal/panel"
 	"copywhere/internal/store"
 )
@@ -882,7 +881,9 @@ func (s *Service) TypeSpeechText(text string) error {
 	if !s.SpeechInputEnabled() {
 		return errors.New("语音输入未启用")
 	}
-	input.InjectUnicodeText(text)
+	if text = prepareSpeechText(text); text != "" {
+		injectSpeechText(text)
+	}
 	return nil
 }
 
