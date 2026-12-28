@@ -10,6 +10,13 @@ const FEED_TEXT_MAX = 1 << 20;
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+// 构建注入的版本号带前导 v（如 v0.7.0）；兼容不带 v 的旧值，但不能拼成 vv0.7.0。
+function fmtVersion(version) {
+  const text = String(version ?? "").trim();
+  if (!text) return "—";
+  if (text === "dev" || /^v/i.test(text)) return text;
+  return "v" + text;
+}
 // hlHTML 把搜索命中的子串包成 <mark>：先按纯文本切分再逐段转义，
 // 这样即使关键字里带 & < " 也不会切到 HTML 实体中间去。
 // 匹配规则是大小写不敏感的字面子串，与 Go 端 SQLite 的 LIKE 口径一致。
@@ -949,7 +956,7 @@ async function hideWindow() {
 function applyState(st) {
   if (!st) return;
   app.state = st;
-  $("verLabel").textContent = "v" + (st.version || "—");
+  $("verLabel").textContent = fmtVersion(st.version);
   $("dockSelfName").textContent = st.nodeName || "—";
   $("dockSelfName").title = st.nodeName || "";
   $("dockSelfIP").textContent = st.selfIP || "—";
@@ -2178,7 +2185,7 @@ function fillSettings(s) {
 function fillAbout() {
   const st = app.state || {};
   const info = app.info || {};
-  $("aboutVersion").textContent = info.version || st.version || "—";
+  $("aboutVersion").textContent = fmtVersion(info.version || st.version);
   $("aboutConfig").textContent = info.configPath || st.configPath || "—";
   $("aboutMessages").textContent = info.messagesPath || "—";
   $("aboutReceiveDir").textContent = info.receiveDir || st.receiveDir || "—";

@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -113,5 +114,26 @@ func TestFrontendBoundMethodsExist(t *testing.T) {
 	sort.Strings(missing)
 	if len(missing) > 0 {
 		t.Fatalf("app.js 调用了 Service 上不存在的方法: %v", missing)
+	}
+}
+
+func TestFrontendVersionLabelDoesNotDoublePrefix(t *testing.T) {
+	jsRaw, err := os.ReadFile("frontend/app.js")
+	if err != nil {
+		t.Fatalf("读取 app.js: %v", err)
+	}
+	js := string(jsRaw)
+	if strings.Contains(js, `"v" + (st.version`) {
+		t.Fatal("前端仍无条件给版本号加 v；后端注入 v0.7.0 时会显示成 vv0.7.0")
+	}
+	for _, want := range []string{
+		"function fmtVersion(version)",
+		`/^v/i.test(text)`,
+		`$("verLabel").textContent = fmtVersion(st.version)`,
+		`$("aboutVersion").textContent = fmtVersion(info.version || st.version)`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js 缺少版本号格式化接线: %s", want)
+		}
 	}
 }
