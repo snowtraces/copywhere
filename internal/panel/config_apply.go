@@ -62,6 +62,21 @@ func ApplyConfig(core Core, cfg *config.Config, cfgPath string, in map[string]an
 			errs = append(errs, "text_sync 需要布尔值")
 		}
 	}
+	if v, ok := in["speech_input"]; ok {
+		if bv, ok := v.(bool); ok {
+			cfg.SpeechInput = bv
+		} else {
+			errs = append(errs, "speech_input 需要布尔值")
+		}
+	}
+	if v, ok := in["speech_hotkey"]; ok {
+		sv, ok := v.(string)
+		if !ok || !validSpeechHotkey(sv) {
+			errs = append(errs, "speech_hotkey 仅支持 ctrl、shift、ctrl_space、alt")
+		} else {
+			cfg.SpeechHotkey = sv
+		}
+	}
 	// 资源管理器右键菜单：开关即注册/注销（HKCU 项），失败则整体不落盘
 	oldShellMenu := cfg.ShellMenu
 	shellMenuChanged := false
@@ -212,6 +227,15 @@ func ApplyConfig(core Core, cfg *config.Config, cfgPath string, in map[string]an
 		core.SyncKVMFrom(oldKVMLeft, oldKVMRight)
 	}
 	return nil
+}
+
+func validSpeechHotkey(key string) bool {
+	switch key {
+	case "ctrl", "shift", "ctrl_space", "alt":
+		return true
+	default:
+		return false
+	}
 }
 
 // shellMenuTimeout 是注册表菜单操作的上限：安全软件拦截时写入可能长时间挂起，

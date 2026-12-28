@@ -241,6 +241,34 @@ function bindWailsEvents() {
     const d = e && e.data ? e.data : e;
     if (d && d.message) toast(d.message, !!d.error);
   });
+  wails.Events.On("cw:speech-progress", (e) => {
+    const d = e && e.data ? e.data : e;
+    if (!d) return;
+    const percent = d.total > 0 ? `${Math.floor(d.current * 100 / d.total)}%` : `${Math.floor(d.current / (1024 * 1024))} MB`;
+    const progress = $(d.kind === "dll" ? "speechDLLProgress" : "speechModelProgress");
+    const status = $(d.kind === "dll" ? "speechDLLStatus" : "speechModelStatus");
+    if (progress) {
+      progress.hidden = false;
+      if (d.total > 0) { progress.max = d.total; progress.value = d.current; }
+      else progress.removeAttribute("value");
+    }
+    if (status) {
+      status.className = "speech-asset-status";
+      status.textContent = d.total > 0 ? `${d.label} · ${fmtBytes(d.current)} / ${fmtBytes(d.total)}` : `${d.label} · ${fmtBytes(d.current)}`;
+    }
+    if ($("settingsHint")) $("settingsHint").textContent = `正在下载语音${d.label}：${percent}`;
+  });
+  wails.Events.On("cw:speech-assets", (e) => {
+    const p = e && e.data ? e.data : e;
+    if (!p) return;
+    const status = p.status || p;
+    renderSpeechAssets(status);
+    if (status.enabled && $("settingsHint")) {
+      if (p.error) $("settingsHint").textContent = "语音资源准备失败，请检查网络后重试";
+      else if (status.modelReady && status.dllReady) $("settingsHint").textContent = "语音资源已就绪";
+      else $("settingsHint").textContent = "正在准备语音资源…";
+    }
+  });
   // 窗口模式/置顶/吸边收起由 Go 端改变（托盘、拖动吸边、右键菜单）时推送。
   wails.Events.On("cw:ui", (e) => {
     const ui = e && e.data ? e.data : e;
@@ -2101,11 +2129,12 @@ async function respondPair(accept) {
 
 async function openSettings() {
   try {
-    const [s, paired, info] = await Promise.all([call("Settings"), call("Paired"), call("Info")]);
+    const [s, paired, info, speech] = await Promise.all([call("Settings"), call("Paired"), call("Info"), call("SpeechAssetsStatus")]);
     app.settings = s;
     app.paired = Array.isArray(paired) ? paired : [];
     app.info = info;
     fillSettings(s);
+    renderSpeechAssets(speech);
     renderPaired();
     fillAbout();
     $("settingsBackdrop").hidden = false;
@@ -2115,6 +2144,17 @@ async function openSettings() {
   }
 }
 
+function renderSpeechAssets(status) {
+  if (!status) return;
+  const model = $("speechModelStatus"), dll = $("speechDLLStatus");
+  const modelProgress = $("speechModelProgress"), dllProgress = $("speechDLLProgress");
+  modelProgress.hidden = true; dllProgress.hidden = true;
+  model.className = "speech-asset-status " + (status.modelReady ? "ready" : "missing");
+  model.textContent = status.modelReady ? `已就绪 · ${fmtBytes(status.modelBytes)}` : "未下载或不完整";
+  dll.className = "speech-asset-status " + (status.dllReady ? "ready" : "missing");
+  dll.textContent = status.dllReady ? `已就绪 · ${status.dllFiles} 个 · ${fmtBytes(status.dllBytes)}` : `未就绪 · ${status.dllFiles}/3 个`;
+}
+
 function fillSettings(s) {
   if (!s) return;
   $("cfgNodeName").value = s.nodeName || "";
@@ -2122,6 +2162,8 @@ function fillSettings(s) {
   $("cfgThreshold").value = s.maxAutoCopyMB ?? 0;
   $("cfgAutoPaste").checked = !!s.autoPaste;
   $("cfgTextSync").checked = !!s.textSync;
+  $("cfgSpeechInput").checked = !!s.speechInput;
+  $("cfgSpeechHotkey").value = s.speechHotkey || "ctrl";
   $("cfgShellMenu").checked = !!s.shellMenu;
   $("cfgKvmEnabled").checked = !!s.kvmEnabled;
   $("cfgKvmTouchpad").checked = !!s.kvmTouchpad;
@@ -2201,6 +2243,8 @@ async function saveSettings() {
   setIf("max_auto_copy_mb", num("cfgThreshold"), s.maxAutoCopyMB);
   setIf("auto_paste", $("cfgAutoPaste").checked, !!s.autoPaste);
   setIf("text_sync", $("cfgTextSync").checked, !!s.textSync);
+  setIf("speech_input", $("cfgSpeechInput").checked, !!s.speechInput);
+  setIf("speech_hotkey", $("cfgSpeechHotkey").value, s.speechHotkey || "ctrl");
   setIf("shell_menu", $("cfgShellMenu").checked, !!s.shellMenu);
   setIf("kvm_enabled", $("cfgKvmEnabled").checked, !!s.kvmEnabled);
   setIf("kvm_touchpad_gestures", $("cfgKvmTouchpad").checked, !!s.kvmTouchpad);
@@ -2219,12 +2263,14 @@ async function saveSettings() {
   try {
     await call("SaveSettings", payload);
     toast("设置已保存并即时生效");
-    const [st, sett] = await Promise.all([call("State"), call("Settings")]);
+    const [st, sett, speech] = await Promise.all([call("State"), call("Settings"), call("SpeechAssetsStatus")]);
     app.settings = sett;
     applyState(st);
     fillSettings(sett);
+    renderSpeechAssets(speech);
     fillAbout();
   } catch (e) {
+    try { renderSpeechAssets(await call("SpeechAssetsStatus")); } catch {}
     toast("保存失败: " + errText(e), true);
   } finally {
     btn.disabled = false;

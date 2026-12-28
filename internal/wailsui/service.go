@@ -21,12 +21,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unsafe"
 
 	appcore "copywhere/internal/app"
 	"copywhere/internal/clip"
 	"copywhere/internal/config"
 	"copywhere/internal/discovery"
+	"copywhere/internal/input"
 	"copywhere/internal/panel"
 	"copywhere/internal/store"
 )
@@ -112,6 +115,8 @@ type Settings struct {
 	MaxAutoCopyMB int64  `json:"maxAutoCopyMB"`
 	AutoPaste     bool   `json:"autoPaste"`
 	TextSync      bool   `json:"textSync"`
+	SpeechInput   bool   `json:"speechInput"`
+	SpeechHotkey  string `json:"speechHotkey"`
 	KVMEnabled    bool   `json:"kvmEnabled"`
 	KVMTouchpad   bool   `json:"kvmTouchpad"`
 	KVMTouchSpeed int    `json:"kvmTouchSpeed"`
@@ -128,6 +133,15 @@ type Settings struct {
 	AnnounceSec   int    `json:"announceSec"`
 	PeerTTLSec    int    `json:"peerTTLSec"`
 	ConfigPath    string `json:"configPath"`
+}
+
+type SpeechAssetStatus struct {
+	Enabled    bool  `json:"enabled"`
+	ModelReady bool  `json:"modelReady"`
+	ModelBytes int64 `json:"modelBytes"`
+	DLLReady   bool  `json:"dllReady"`
+	DLLFiles   int   `json:"dllFiles"`
+	DLLBytes   int64 `json:"dllBytes"`
 }
 
 // Core 是桌面端需要的核心服务能力（生产环境由 *app.App 实现）。
@@ -164,6 +178,11 @@ type Service struct {
 	started time.Time
 
 	mu sync.Mutex
+
+	// 低级全局键盘/鼠标钩子线程只读取这两个原子快照；不能在钩子里获取 mu。
+	speechEnabled     atomic.Bool
+	speechHotkeyState atomic.Uint32
+	speechPreparing   atomic.Bool
 
 	emitMu sync.RWMutex
 	emit   func(name string, data any)
@@ -202,6 +221,7 @@ func NewService(core Core, cfg *config.Config, cfgPath string, bus *panel.Bus) *
 		feedKeys: make(map[string]struct{}),
 		favPath:  favoritesFilePath(cfgPath),
 	}
+	svc.syncSpeechRuntimeLocked()
 	svc.openMessageStore()
 	// 老收藏（favorites.json 迁进来的）补收藏区文件副本：复制失败只记日志，不影响启动。
 	svc.favMu.Lock()
@@ -616,6 +636,8 @@ func (s *Service) Settings() Settings {
 		MaxAutoCopyMB: s.cfg.MaxAutoCopyMB,
 		AutoPaste:     s.cfg.AutoPaste,
 		TextSync:      s.cfg.TextSync,
+		SpeechInput:   s.cfg.SpeechInput,
+		SpeechHotkey:  speechHotkeyValue(s.cfg.SpeechHotkey),
 		KVMEnabled:    s.cfg.KVMOn(),
 		KVMTouchpad:   s.cfg.KVMTouchpadOn(),
 		KVMTouchSpeed: s.cfg.KVMTouchpadSpeedPct(),
@@ -841,12 +863,39 @@ func (s *Service) SaveSettings(in map[string]any) error {
 	}
 	s.mu.Lock()
 	err := panel.ApplyConfig(s.core, s.cfg, s.cfgPath, in)
+	s.syncSpeechRuntimeLocked()
 	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	s.EmitSnapshot()
+	// 配置已落盘，保存 RPC 立即返回。资源下载/校验放到后台（首次开启、失败后
+	// 重试或改其他设置再保存都能触发），失败时单独提示，不再误报“保存失败”。
+	if s.SpeechInputEnabled() {
+		s.scheduleSpeechAssetsPreparation()
+	}
 	return nil
+}
+
+// TypeSpeechText writes recognized text into whichever application owns focus.
+func (s *Service) TypeSpeechText(text string) error {
+	if !s.SpeechInputEnabled() {
+		return errors.New("语音输入未启用")
+	}
+	input.InjectUnicodeText(text)
+	return nil
+}
+
+func (s *Service) HideSpeechHint() {
+	if hwnd := speechToolbarHWND.Load(); hwnd != 0 {
+		hideSpeechToolbar(unsafe.Pointer(hwnd))
+	}
+}
+
+func (s *Service) SpeechAssetsStatus() SpeechAssetStatus {
+	status := speechAssetsStatus()
+	status.Enabled = s.SpeechInputEnabled()
+	return status
 }
 
 // SetPausedFromTray 供托盘菜单调用：切换后同步托盘复选框与窗口 UI。

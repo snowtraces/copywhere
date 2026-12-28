@@ -22,6 +22,8 @@ type Config struct {
 	ReceiveDir     string     `json:"receive_dir"`                     // 接收文件保存目录
 	AutoPaste      bool       `json:"auto_paste"`                      // 收到文件后自动写入本机剪贴板
 	TextSync       bool       `json:"text_sync"`                       // 同步剪贴板文本
+	SpeechInput    bool       `json:"speech_input"`                    // 全局语音输入，默认关闭
+	SpeechHotkey   string     `json:"speech_hotkey"`                   // ctrl / shift / ctrl_space / alt
 	ShellMenu      *bool      `json:"shell_menu,omitempty"`            // 资源管理器右键菜单「用 copywhere 发送」（缺省开启）
 	AnnounceSec    int        `json:"announce_interval_sec"`           // 可被发现窗口内的广播间隔（秒）
 	PeerTTLSec     int        `json:"peer_ttl_sec"`                    // 节点存活时长（秒）
@@ -105,6 +107,7 @@ func Default() (*Config, error) {
 		ReceiveDir:     filepath.Join(home, ".copywhere", "files"),
 		AutoPaste:      true,
 		TextSync:       true,
+		SpeechHotkey:   "ctrl",
 		AnnounceSec:    2,
 		PeerTTLSec:     12,
 		DiscoverWinSec: 30,
@@ -162,6 +165,9 @@ func Load(path string) (*Config, error) {
 		home, _ := os.UserHomeDir()
 		cfg.ReceiveDir = filepath.Join(home, ".copywhere", "files")
 	}
+	if !validSpeechHotkey(cfg.SpeechHotkey) {
+		cfg.SpeechHotkey = "ctrl"
+	}
 	if cfg.AnnounceSec <= 0 {
 		cfg.AnnounceSec = 2
 	}
@@ -178,6 +184,15 @@ func Load(path string) (*Config, error) {
 		cfg.KVMPort = 47832
 	}
 	return &cfg, nil
+}
+
+func validSpeechHotkey(key string) bool {
+	switch key {
+	case "ctrl", "shift", "ctrl_space", "alt":
+		return true
+	default:
+		return false
+	}
 }
 
 // KVMOn 返回 KVM 是否启用（字段缺省即启用）。

@@ -1,0 +1,487 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>语音输入</title>
+<style>
+  :root {
+    --size: 96px;
+    --ink: #f1f8fa;
+    --muted: #a8c0ca;
+    --tone: #8bdfe6;
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    background: transparent;
+  }
+
+  body {
+    display: grid;
+    place-items: center;
+    color: var(--ink);
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    -webkit-user-select: none;
+    user-select: none;
+    cursor: default;
+  }
+
+  .stage {
+    position: relative;
+    width: var(--size);
+    height: var(--size);
+    display: grid;
+    place-items: center;
+    --tone: #8bdfe6;
+  }
+
+  .stage[data-state="recording"] { --tone: #ff6b7d; }
+  .stage[data-state="thinking"] { --tone: #00d8cf; }
+  .stage[data-state="error"] { --tone: #ffba59; }
+
+  /* 外圈只画在圆形窗口内，作为状态光晕；再大就会被原生圆形区域裁掉。 */
+  .halo {
+    position: absolute;
+    inset: 2px;
+    z-index: 0;
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px var(--tone);
+    opacity: .22;
+    pointer-events: none;
+  }
+
+  .stage[data-state="starting"] .halo { animation: breathe 1.5s ease-in-out infinite; }
+  .stage[data-state="recording"] .halo { animation: halo-pulse 1.55s ease-out infinite; }
+
+  .orb {
+    position: absolute;
+    inset: 6px;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    border-radius: 50%;
+    overflow: hidden;
+    background: radial-gradient(110% 110% at 50% 0%, #243740 0%, #111f28 53%, #091319 100%);
+    border: 1px solid rgba(255, 255, 255, .13);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .13),
+                inset 0 -12px 20px rgba(0, 0, 0, .24),
+                0 6px 14px rgba(0, 0, 0, .34);
+    transition: border-color .18s ease, box-shadow .18s ease;
+  }
+
+  .orb::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: radial-gradient(circle at 50% 34%, rgba(0, 216, 207, .15), transparent 56%);
+    pointer-events: none;
+  }
+
+  .stage[data-state="starting"] .orb::before {
+    background: radial-gradient(circle at 50% 34%, rgba(139, 223, 230, .15), transparent 56%);
+  }
+  .stage[data-state="recording"] .orb {
+    border-color: rgba(255, 107, 125, .76);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .16),
+                inset 0 0 18px rgba(255, 107, 125, .12),
+                0 6px 14px rgba(0, 0, 0, .34);
+  }
+  .stage[data-state="recording"] .orb::before {
+    background: radial-gradient(circle at 50% 34%, rgba(255, 107, 125, .22), transparent 58%);
+  }
+  .stage[data-state="error"] .orb { border-color: rgba(255, 186, 89, .62); }
+  .stage[data-state="error"] .orb::before {
+    background: radial-gradient(circle at 50% 34%, rgba(255, 186, 89, .18), transparent 58%);
+  }
+
+  .visual {
+    position: relative;
+    z-index: 1;
+    width: 38px;
+    height: 29px;
+    display: grid;
+    place-items: center;
+  }
+
+  .visual > * {
+    grid-area: 1 / 1;
+    transition: opacity .14s ease, visibility .14s ease;
+  }
+
+  .mic, .wave, .spinner, .error-mark {
+    opacity: 0;
+    visibility: hidden;
+  }
+
+  .stage[data-state="starting"] .mic { color: #bceaf0; opacity: 1; visibility: visible; }
+  .stage[data-state="recording"] .wave { opacity: 1; visibility: visible; }
+  .stage[data-state="thinking"] .spinner { opacity: 1; visibility: visible; }
+  .stage[data-state="error"] .error-mark { color: var(--tone); opacity: 1; visibility: visible; }
+
+  .mic { display: block; }
+
+  .wave {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    height: 28px;
+  }
+
+  .wave i {
+    display: block;
+    width: 3px;
+    height: 4px;
+    min-height: 4px;
+    max-height: 26px;
+    border-radius: 99px;
+    background: var(--tone);
+    will-change: height;
+  }
+
+  .spinner {
+    width: 23px;
+    height: 23px;
+    border: 2.5px solid rgba(255, 255, 255, .15);
+    border-top-color: var(--tone);
+    border-right-color: rgba(0, 216, 207, .45);
+    border-radius: 50%;
+    animation: spin .82s linear infinite;
+  }
+
+  .error-mark {
+    width: 24px;
+    height: 24px;
+  }
+
+  .label {
+    position: relative;
+    z-index: 1;
+    max-width: 68px;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 13px;
+    letter-spacing: .4px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .stage[data-state="recording"] .label { color: #ffe0e5; }
+  .stage[data-state="thinking"] .label { color: #cffffc; }
+  .stage[data-state="error"] .label { color: #ffe0b8; }
+
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  @keyframes breathe {
+    0%, 100% { opacity: .18; transform: scale(.96); }
+    50% { opacity: .50; transform: scale(1); }
+  }
+
+  @keyframes halo-pulse {
+    0% { opacity: .58; transform: scale(.9); }
+    72%, 100% { opacity: 0; transform: scale(1); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .halo, .spinner { animation: none; }
+    .spinner { opacity: .65; }
+  }
+</style>
+</head>
+<body>
+<div class="stage" id="stage" data-state="starting" role="status" aria-live="polite" aria-atomic="true">
+  <div class="halo" aria-hidden="true"></div>
+  <div class="orb">
+    <div class="visual" aria-hidden="true">
+      <svg class="mic" viewBox="0 0 24 28" width="22" height="26" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="8" y="2" width="8" height="14" rx="4"/>
+        <path d="M4.5 13v1.1a7.5 7.5 0 0 0 15 0V13M12 21.6V26M8.2 26h7.6"/>
+      </svg>
+      <div class="wave" id="wave">
+        <i></i><i></i><i></i><i></i><i></i>
+      </div>
+      <div class="spinner"></div>
+      <svg class="error-mark" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M12 7.5v5.5M12 16.5h.01"/>
+      </svg>
+    </div>
+    <div class="label" id="state">准备中</div>
+  </div>
+</div>
+<script type="module">
+import * as wails from "/wails/runtime.js";
+
+const SVC = "copywhere/internal/wailsui.Service";
+const call = (method, ...args) => wails.Call.ByName(`${SVC}.${method}`, ...args);
+const $ = id => document.getElementById(id);
+const stage = $("stage");
+const label = $("state");
+const waveBars = Array.from($("wave").children);
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+let attempt = null;
+let processing = false;
+let errorTimer = 0;
+let generation = 0;
+
+function setState(state, text) {
+  stage.dataset.state = state;
+  label.textContent = text;
+}
+
+function stopErrorTimer() {
+  if (errorTimer) {
+    clearTimeout(errorTimer);
+    errorTimer = 0;
+  }
+}
+
+function cleanupAttempt(a) {
+  if (!a) return;
+  if (a.raf) cancelAnimationFrame(a.raf);
+  a.raf = 0;
+  if (a.processor) {
+    a.processor.onaudioprocess = null;
+    try { a.processor.disconnect(); } catch (_) {}
+  }
+  if (a.source) {
+    try { a.source.disconnect(); } catch (_) {}
+  }
+  if (a.stream) a.stream.getTracks().forEach(track => track.stop());
+  if (a.ctx) void a.ctx.close().catch(() => {});
+  a.stream = null;
+  a.ctx = null;
+  a.source = null;
+  a.processor = null;
+  a.analyser = null;
+  a.chunks = [];
+}
+
+function hideOverlay() {
+  setState("idle", "");
+  void call("HideSpeechHint");
+}
+
+function fail(text) {
+  stopErrorTimer();
+  setState("error", text);
+  errorTimer = setTimeout(() => {
+    errorTimer = 0;
+    if (stage.dataset.state === "error") hideOverlay();
+  }, 1800);
+}
+
+function animatedLevel(a) {
+  if (!a.analyser || !a.timeBuf) return 0;
+  a.analyser.getByteTimeDomainData(a.timeBuf);
+  let sum = 0;
+  for (const value of a.timeBuf) {
+    const sample = (value - 128) / 128;
+    sum += sample * sample;
+  }
+  return Math.min(1, Math.sqrt(sum / a.timeBuf.length) * 6.5);
+}
+
+function startVisualizer(a) {
+  const profile = [0.4, 0.72, 1, 0.7, 0.42];
+  if (reducedMotion) {
+    waveBars.forEach((bar, i) => { bar.style.height = `${6 + profile[i] * 14}px`; });
+    return;
+  }
+  let smoothed = 0;
+  const draw = now => {
+    if (attempt !== a) return;
+    a.raf = requestAnimationFrame(draw);
+    smoothed += (animatedLevel(a) - smoothed) * 0.3;
+    const seconds = now / 1000;
+    waveBars.forEach((bar, i) => {
+      const sway = Math.abs(Math.sin(seconds * 4.6 + i * 1.08 + smoothed * 2));
+      const energy = 0.14 + sway * (0.2 + smoothed * 0.72);
+      const height = 4 + energy * profile[i] * 22;
+      bar.style.height = `${Math.min(26, Math.max(4, height)).toFixed(1)}px`;
+    });
+  };
+  a.raf = requestAnimationFrame(draw);
+}
+
+async function startAttempt() {
+  stopErrorTimer();
+  if (processing || attempt) return;
+
+  generation++;
+  const a = {
+    stream: null, ctx: null, source: null, processor: null, analyser: null,
+    chunks: [], raf: 0, timeBuf: null, sampleRate: 0,
+  };
+  attempt = a;
+  setState("starting", "准备中");
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    if (attempt !== a) {
+      stream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    a.stream = stream;
+    const ctx = new AudioContext();
+    a.ctx = ctx;
+    if (ctx.state === "suspended") await ctx.resume();
+    if (attempt !== a) return;
+
+    a.sampleRate = ctx.sampleRate;
+    a.source = ctx.createMediaStreamSource(stream);
+    a.analyser = ctx.createAnalyser();
+    a.analyser.fftSize = 256;
+    a.analyser.smoothingTimeConstant = 0.66;
+    a.timeBuf = new Uint8Array(a.analyser.fftSize);
+    a.processor = ctx.createScriptProcessor(4096, 1, 1);
+    a.processor.onaudioprocess = event => {
+      if (attempt !== a) return;
+      a.chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+      event.outputBuffer.getChannelData(0).fill(0);
+    };
+    a.source.connect(a.analyser);
+    a.analyser.connect(a.processor);
+    a.processor.connect(ctx.destination);
+
+    setState("recording", "松开结束");
+    startVisualizer(a);
+  } catch (error) {
+    if (attempt === a) {
+      attempt = null;
+      cleanupAttempt(a);
+      fail("无法录音");
+    }
+  }
+}
+
+function resample(samples, fromRate, toRate) {
+  if (!samples.length) return new Float32Array(1);
+  const count = Math.max(1, Math.floor(samples.length * toRate / fromRate));
+  const out = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = samples[Math.min(samples.length - 1, Math.floor(i * fromRate / toRate))];
+  }
+  return out;
+}
+
+function encodeWav(samples, sampleRate) {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const put = (offset, text) => {
+    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+  };
+  put(0, "RIFF");
+  view.setUint32(4, 36 + samples.length * 2, true);
+  put(8, "WAVE");
+  put(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  put(36, "data");
+  view.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const sample = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+  }
+  return buffer;
+}
+
+function toBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(binary);
+}
+
+async function finishAttempt() {
+  stopErrorTimer();
+  const a = attempt;
+  if (!a) return;
+  attempt = null;
+  const token = ++generation;
+
+  if (!a.processor || !a.ctx) {
+    cleanupAttempt(a);
+    hideOverlay();
+    return;
+  }
+
+  const rate = a.sampleRate;
+  const total = a.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const samples = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of a.chunks) {
+    samples.set(chunk, offset);
+    offset += chunk.length;
+  }
+  cleanupAttempt(a);
+
+  processing = true;
+  setState("thinking", "识别中");
+  try {
+    const wav = encodeWav(resample(samples, rate, 16000), 16000);
+    const text = await call("RecognizeSpeech", toBase64(wav));
+    if (token !== generation) return;
+    if (!text) {
+      fail("未识别到语音");
+      return;
+    }
+    await call("TypeSpeechText", text);
+    if (token !== generation) return;
+    hideOverlay();
+  } catch (error) {
+    if (token === generation) fail("识别失败");
+  } finally {
+    processing = false;
+  }
+}
+
+function cancelAttempt() {
+  stopErrorTimer();
+  generation++;
+  const a = attempt;
+  attempt = null;
+  cleanupAttempt(a);
+  hideOverlay();
+}
+
+wails.Events.On("cw:speech-key", event => {
+  const data = event && event.data ? event.data : event;
+  if (!data) return;
+  if (data.cancel) cancelAttempt();
+  else if (data.down) void startAttempt();
+  else void finishAttempt();
+});
+
+window.addEventListener("pagehide", () => {
+  stopErrorTimer();
+  const a = attempt;
+  attempt = null;
+  cleanupAttempt(a);
+});
+</script>
+</body>
+</html>

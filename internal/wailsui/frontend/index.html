@@ -382,6 +382,27 @@ try {
         </div>
       </section>
 
+      <section class="cfg-group speech-settings">
+        <h3>语音输入</h3>
+        <div class="field-row">
+          <label class="switch"><input type="checkbox" id="cfgSpeechInput"><span class="knob"></span><span>启用语音输入工具条</span></label>
+        </div>
+        <label class="field speech-hotkey"><span class="field-label">按住触发键</span><select id="cfgSpeechHotkey"><option value="ctrl">Ctrl</option><option value="shift">Shift</option><option value="ctrl_space">Ctrl + Space</option><option value="alt">Alt</option></select><span class="field-hint">单独按住开始录音，松开识别；与其他键或鼠标组合时不会触发</span></label>
+        <div class="speech-assets">
+          <div class="speech-asset-row">
+            <span class="speech-asset-name">SenseVoice-Small 模型</span>
+            <span id="speechModelStatus" class="speech-asset-status">未检查</span>
+          </div>
+          <progress id="speechModelProgress" max="100" value="0" hidden></progress>
+          <div class="speech-asset-row">
+            <span class="speech-asset-name">推理运行库 DLL</span>
+            <span id="speechDLLStatus" class="speech-asset-status">未检查</span>
+          </div>
+          <progress id="speechDLLProgress" max="100" value="0" hidden></progress>
+        </div>
+        <span class="field-hint speech-hint">首次启用时按需下载，文件保存在 %AppData%\copywhere</span>
+      </section>
+
       <section class="cfg-group">
         <h3>跨屏（KVM）</h3>
         <div class="field-row">

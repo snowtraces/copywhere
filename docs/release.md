@@ -33,7 +33,10 @@ goversioninfo -o cmd/copywhere/rsrc_windows_amd64.syso cmd/copywhere/versioninfo
 这一步确保 exe 属性页中的文件版本与产品版本匹配发布版本；只设置 Go 的 `-ldflags` 版本
 不会更新 Windows 资源属性。
 
-发布主产物是**一个** GUI 子系统 exe（双击不弹控制台）；命令行也用同一个 exe：
+发布主产物是**一个** GUI 子系统 exe（双击不弹控制台）；命令行也用同一个 exe。
+默认关闭语音输入时不加载或下载 sherpa-onnx DLL；开启后程序动态加载下载到
+`%AppData%\copywhere\dll` 的 DLL，并把 SenseVoice 模型保存在
+`%AppData%\copywhere\models\SenseVoice-Small`。
 窗口实例在跑时经命名管道委派给它执行并等待结果，没有实例时进程内独立执行。
 脚本取输出请用管道（`| Out-File`），不要用 `>`。可选的第二个产物是控制台子系统版本，
 供需要 `>` 重定向或裸退出码的脚本使用。
@@ -44,7 +47,6 @@ $v = "vX.Y.Z"   # 与 CHANGELOG / git tag 保持一致
 # 主产物：GUI 子系统（不要加控制台，否则双击会闪黑框）
 go build -trimpath -ldflags "-s -w -H windowsgui -X copywhere/internal/app.Version=$v -X main.buildFlavor=gui" `
   -o copywhere-$v-windows-amd64.exe ./cmd/copywhere
-
 
 ```
 
@@ -65,8 +67,9 @@ exe 图标与版本信息由 `cmd/copywhere/rsrc_windows_amd64.syso` 自动嵌�
 
 产物运行需要系统 WebView2 运行时（Win10 1803+ / Win11 一般自带）；发布说明中应保留该前提。
 
-产物命名规范：`copywhere-$v-windows-amd64.exe`（唯一产物）。产物只进 GitHub Release 附件，
+产物命名规范：`copywhere-$v-windows-amd64.exe`。产物只进 GitHub Release 附件，
 **不要提交进 git 仓库**。
+
 ## 4. 提交与打标签
 
 ```powershell

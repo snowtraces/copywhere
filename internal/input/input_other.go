@@ -3,6 +3,22 @@
 // Package input 的非 Windows 占位实现：KVM 功能仅支持 Windows。
 package input
 
+// SetKeyObserver is unavailable outside Windows.
+func SetKeyObserver(func(vk uint32, down bool) bool) {}
+
+// SetPointerActivityObserver is unavailable outside Windows.
+func SetPointerActivityObserver(func()) {}
+
+// AnyMouseButtonDown is unavailable outside Windows.
+func AnyMouseButtonDown() bool { return false }
+
+// InjectUnicodeText is unavailable outside Windows.
+func InjectUnicodeText(string) {}
+
+// FocusPoint is unavailable outside Windows.
+func FocusPoint() (x, y int, ok bool) { return 0, 0, false }
+func HasTextFocus() bool              { return false }
+
 // Rect 是虚拟桌面坐标系中的一个矩形。
 type Rect struct {
 	X, Y, W, H int

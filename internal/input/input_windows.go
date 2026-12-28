@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -67,6 +68,7 @@ const (
 
 	keyeventfExtendedKey = 0x0001
 	keyeventfKeyUp       = 0x0002
+	keyeventfUnicode     = 0x0004
 
 	hwndMessage = ^uintptr(2) // (HWND)-3
 )
@@ -90,12 +92,18 @@ var (
 	procGetSystemParametersInfoW      = user32.NewProc("SystemParametersInfoW")
 	procSetCursorPos                  = user32.NewProc("SetCursorPos")
 	procGetCursorPos                  = user32.NewProc("GetCursorPos")
+	procGetForegroundWindow           = user32.NewProc("GetForegroundWindow")
+	procGetWindowThreadProcessID      = user32.NewProc("GetWindowThreadProcessId")
+	procGetGUIThreadInfo              = user32.NewProc("GetGUIThreadInfo")
+	procGetWindowRect                 = user32.NewProc("GetWindowRect")
+	procMapWindowPoints               = user32.NewProc("MapWindowPoints")
 	procClipCursor                    = user32.NewProc("ClipCursor")
 	procMapVirtualKeyW                = user32.NewProc("MapVirtualKeyW")
 	procSetProcessDPIAware            = user32.NewProc("SetProcessDPIAware")
 	procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
 	procEnumDisplayMonitors           = user32.NewProc("EnumDisplayMonitors")
 	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
+	procGetAsyncKeyState              = user32.NewProc("GetAsyncKeyState")
 
 	shcore               = windows.NewLazySystemDLL("shcore.dll")
 	procGetDpiForMonitor = shcore.NewProc("GetDpiForMonitor")
@@ -117,10 +125,49 @@ type Callbacks struct {
 }
 
 var (
-	cbs      Callbacks
-	suppress atomic.Bool // 为 true 时吞掉本地鼠标/键盘事件（主控机控制远端期间）
-	started  atomic.Bool
+	cbs           Callbacks
+	suppress      atomic.Bool // 为 true 时吞掉本地鼠标/键盘事件（主控机控制远端期间）
+	started       atomic.Bool
+	keyObserverMu sync.RWMutex
+	keyObserver   func(vk uint32, down bool) bool
+	pointerObsMu  sync.RWMutex
+	pointerObs    func()
 )
+
+// SetKeyObserver registers an additional observer for physical global keys.
+// Returning true consumes the physical key event before it reaches the app.
+func SetKeyObserver(fn func(vk uint32, down bool) bool) {
+	keyObserverMu.Lock()
+	keyObserver = fn
+	keyObserverMu.Unlock()
+}
+
+// SetPointerActivityObserver 注册只读的物理鼠标活动观察器（按下按键或滚轮）。
+// 它不拦截事件，供语音快捷键判断当前是否还在单独使用修饰键。
+func SetPointerActivityObserver(fn func()) {
+	pointerObsMu.Lock()
+	pointerObs = fn
+	pointerObsMu.Unlock()
+}
+
+// AnyMouseButtonDown 报告是否有鼠标按键正被按住（含侧键）。
+// 语音快捷键在修饰键按下瞬间用它排除“先按住鼠标、再按修饰键”的组合。
+func AnyMouseButtonDown() bool {
+	for _, vk := range [...]uintptr{0x01, 0x02, 0x04, 0x05, 0x06} {
+		if state, _, _ := procGetAsyncKeyState.Call(vk); state&0x8000 != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// InjectUnicodeText types Unicode text into the current foreground application.
+func InjectUnicodeText(text string) {
+	for _, unit := range utf16.Encode([]rune(text)) {
+		sendKey(0, unit, keyeventfUnicode)
+		sendKey(0, unit, keyeventfUnicode|keyeventfKeyUp)
+	}
+}
 
 // SetSuppress 控制是否吞掉本地输入事件。
 func SetSuppress(b bool) { suppress.Store(b) }
@@ -392,6 +439,59 @@ func InjectKey(vk, scan uint32, down, ext bool) {
 
 type point struct{ x, y int32 }
 
+type winRect struct{ left, top, right, bottom int32 }
+
+type guiThreadInfo struct {
+	cbSize        uint32
+	flags         uint32
+	hwndActive    uintptr
+	hwndFocus     uintptr
+	hwndCapture   uintptr
+	hwndMenuOwner uintptr
+	hwndMoveSize  uintptr
+	hwndCaret     uintptr
+	rcCaret       winRect
+}
+
+// FocusPoint follows the system text caret as an IME does. It returns false when
+// the target application does not expose a usable caret; callers must not treat
+// the focused window's top-left corner as the text insertion point.
+func FocusPoint() (x, y int, ok bool) {
+	hwnd, _, _ := procGetForegroundWindow.Call()
+	if hwnd == 0 {
+		return 0, 0, false
+	}
+	tid, _, _ := procGetWindowThreadProcessID.Call(hwnd, 0)
+	var info guiThreadInfo
+	info.cbSize = uint32(unsafe.Sizeof(info))
+	if r, _, _ := procGetGUIThreadInfo.Call(tid, uintptr(unsafe.Pointer(&info))); r != 0 {
+		if info.hwndCaret != 0 {
+			rc := info.rcCaret
+			if rc.bottom > rc.top {
+				procMapWindowPoints.Call(info.hwndCaret, 0, uintptr(unsafe.Pointer(&rc)), 2)
+				if rc.bottom > rc.top && (rc.left != 0 || rc.top != 0) {
+					return int(rc.left), int(rc.top), true
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// HasTextFocus reports whether the foreground GUI thread exposes a text caret.
+// Unlike FocusPoint, it does not require usable coordinates.
+func HasTextFocus() bool {
+	hwnd, _, _ := procGetForegroundWindow.Call()
+	if hwnd == 0 {
+		return false
+	}
+	tid, _, _ := procGetWindowThreadProcessID.Call(hwnd, 0)
+	var info guiThreadInfo
+	info.cbSize = uint32(unsafe.Sizeof(info))
+	r, _, _ := procGetGUIThreadInfo.Call(tid, uintptr(unsafe.Pointer(&info)))
+	return r != 0 && (info.hwndCaret != 0 || info.flags&1 != 0)
+}
+
 type rect struct{ left, top, right, bottom int32 }
 
 type monitorinfo struct {
@@ -582,6 +682,14 @@ func mouseHookProc(nCode int, wParam, lParam uintptr) uintptr {
 		if !injected && cbs.OnLocalActivity != nil {
 			cbs.OnLocalActivity()
 		}
+		if !injected && isPointerActivity(wParam) {
+			pointerObsMu.RLock()
+			observer := pointerObs
+			pointerObsMu.RUnlock()
+			if observer != nil {
+				observer()
+			}
+		}
 		deliver := !suppress.Load() || injected
 		switch wParam {
 		case wmLButtonDown, wmLButtonUp, wmRButtonDown, wmRButtonUp,
@@ -622,12 +730,29 @@ func mouseHookProc(nCode int, wParam, lParam uintptr) uintptr {
 	return r
 }
 
+func isPointerActivity(wParam uintptr) bool {
+	switch wParam {
+	case wmLButtonDown, wmRButtonDown, wmMButtonDown, wmXButtonDown, wmMouseWheel, wmMouseHWheel:
+		return true
+	default:
+		return false
+	}
+}
+
 func keyHookProc(nCode int, wParam, lParam uintptr) uintptr {
 	defer func() { _ = recover() }()
 	if nCode >= 0 {
 		kb := (*kbdllhookstruct)(unsafe.Pointer(lParam))
 		if kb.flags&llkhfInjected == 0 && cbs.OnLocalActivity != nil {
 			cbs.OnLocalActivity()
+		}
+		if kb.flags&llkhfInjected == 0 {
+			keyObserverMu.RLock()
+			observer := keyObserver
+			keyObserverMu.RUnlock()
+			if observer != nil && observer(kb.vkCode, kb.flags&llkhfUp == 0) {
+				return 1
+			}
 		}
 		if cbs.OnKey != nil {
 			cbs.OnKey(kb.vkCode, kb.scanCode, kb.flags&llkhfUp == 0, kb.flags&llkhfExtended != 0)

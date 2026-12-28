@@ -18,6 +18,7 @@ import (
 
 	appcore "copywhere/internal/app"
 	"copywhere/internal/config"
+	"copywhere/internal/input"
 	"copywhere/internal/panel"
 )
 
@@ -48,8 +49,9 @@ type RunOptions struct {
 // 二次启动 / IPC 唤回时先调用它：简约界面若已收起到屏幕边缘，先展开面板，
 // 否则 SW_RESTORE 后用户只看到一个小图标，会以为窗口没打开。
 var (
-	revealHookMu sync.RWMutex
-	revealHook   func()
+	revealHookMu      sync.RWMutex
+	revealHook        func()
+	speechToolbarHWND atomic.Uintptr
 )
 
 func setRevealHook(fn func()) {
@@ -129,6 +131,9 @@ func Run(opts RunOptions) error {
 	svc.setEmitter(func(name string, data any) {
 		wailsApp.Event.Emit(name, data)
 	})
+	if svc.SpeechInputEnabled() {
+		svc.scheduleSpeechAssetsPreparation()
+	}
 	go svc.StartBridge(ctx)
 
 	statePath := windowStatePath(opts.CfgPath)
@@ -167,6 +172,155 @@ func Run(opts RunOptions) error {
 			DisableFramelessWindowDecorations: true,
 		},
 	})
+	voiceWin := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name: "speech-hint", Title: "语音输入", Width: speechOverlaySize, Height: speechOverlaySize,
+		Frameless: true, DisableResize: true, AlwaysOnTop: true, Hidden: true,
+		InitialPosition: application.WindowXY, X: 80, Y: 100,
+		URL: "/speech-overlay.html", BackgroundType: application.BackgroundTypeTransparent,
+		BackgroundColour: application.NewRGB(0, 0, 0), DefaultContextMenuDisabled: true,
+		Windows: application.WindowsWindow{
+			// 不要 Aero 阴影/装饰，否则会在圆形提示周围留下方形描边。
+			DisableFramelessWindowDecorations: true,
+			HiddenOnTaskbar:                   true,
+		},
+	})
+	voiceWin.Hide()
+	speechOverlayReady := make(chan struct{})
+	var speechOverlayReadyOnce sync.Once
+	voiceWin.OnWindowEvent(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {
+		speechToolbarHWND.Store(uintptr(voiceWin.NativeWindow()))
+		speechOverlayReadyOnce.Do(func() { close(speechOverlayReady) })
+	})
+	speechKeys := make(chan speechKeyAction, 32)
+	const speechModifierArmDelay = 160 * time.Millisecond
+	go func() {
+		showOverlay := func() {
+			placement := speechOverlayPlacement{X: 16, Y: 16, Size: speechOverlaySize}
+			monitors := input.Monitors()
+			mouseX, mouseY := input.CursorPos()
+			chosen := input.Rect{}
+			found := false
+			for _, monitor := range monitors {
+				if mouseX >= monitor.X && mouseX < monitor.X+monitor.W && mouseY >= monitor.Y && mouseY < monitor.Y+monitor.H {
+					chosen, found = monitor, true
+					break
+				}
+			}
+			// 页面就绪后再显示，避免首次按住快捷键时先闪一下空白方窗。
+			<-speechOverlayReady
+			if !found {
+				for _, monitor := range monitors {
+					if monitor.Primary {
+						chosen, found = monitor, true
+						break
+					}
+				}
+			}
+			if found {
+				placement = placeSpeechOverlay(chosen)
+			}
+			showSpeechToolbar(voiceWin.NativeWindow(), placement.X, placement.Y, placement.Size)
+			voiceWin.Show()
+			wailsApp.Event.Emit("cw:speech-key", map[string]any{
+				"down": true, "hotkey": svc.SpeechHotkey(),
+			})
+		}
+
+		pendingStart, overlayShown := false, false
+		var armTimer *time.Timer
+		var arm <-chan time.Time
+		stopArm := func() {
+			if armTimer != nil {
+				armTimer.Stop()
+				armTimer = nil
+				arm = nil
+			}
+		}
+
+		for {
+			select {
+			case action := <-speechKeys:
+				switch action {
+				case speechKeyStart:
+					if pendingStart || overlayShown {
+						continue
+					}
+					// 纯修饰键先等一小段“单按”确认。Shift+C、Ctrl+点击
+					// 等组合大多在等待期间就取消，不会闪出提示或开始录音。
+					if svc.SpeechHotkey() == "ctrl_space" {
+						showOverlay()
+						overlayShown = true
+						continue
+					}
+					pendingStart = true
+					armTimer = time.NewTimer(speechModifierArmDelay)
+					arm = armTimer.C
+				case speechKeyStop:
+					if pendingStart {
+						pendingStart = false
+						stopArm()
+						continue
+					}
+					if !overlayShown {
+						continue
+					}
+					overlayShown = false
+					<-speechOverlayReady
+					wailsApp.Event.Emit("cw:speech-key", map[string]any{"down": false})
+				case speechKeyCancel:
+					if pendingStart {
+						pendingStart = false
+						stopArm()
+						continue
+					}
+					if !overlayShown {
+						continue
+					}
+					overlayShown = false
+					<-speechOverlayReady
+					wailsApp.Event.Emit("cw:speech-key", map[string]any{"down": false, "cancel": true})
+				}
+			case <-arm:
+				armTimer = nil
+				arm = nil
+				if pendingStart {
+					pendingStart = false
+					showOverlay()
+					overlayShown = true
+				}
+			}
+		}
+	}()
+	speechTracker := newSpeechHotkeyTracker(svc.SpeechHotkey())
+	queueSpeechAction := func(action speechKeyAction) {
+		if action == speechKeyNone {
+			return
+		}
+		select {
+		case speechKeys <- action:
+		default:
+		}
+	}
+	input.SetKeyObserver(func(vk uint32, down bool) bool {
+		if !svc.SpeechInputEnabled() {
+			queueSpeechAction(speechTracker.reset())
+			return false
+		}
+		queueSpeechAction(speechTracker.setMode(svc.SpeechHotkey()))
+		action, consume := speechTracker.key(vk, down)
+		if action == speechKeyStart && input.AnyMouseButtonDown() {
+			action = speechTracker.pointerActivity()
+		}
+		queueSpeechAction(action)
+		return consume
+	})
+	input.SetPointerActivityObserver(func() {
+		if svc.SpeechInputEnabled() {
+			queueSpeechAction(speechTracker.pointerActivity())
+		}
+	})
+	defer input.SetKeyObserver(nil)
+	defer input.SetPointerActivityObserver(nil)
 
 	uiWin := wailsWindow{win: win}
 	ctl := newWindowController(uiWin, nativeStyler{win: uiWin}, statePath, st, screens)

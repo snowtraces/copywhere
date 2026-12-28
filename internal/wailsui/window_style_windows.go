@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // 吸边图标需要的原生窗口增强（Windows）。
@@ -16,11 +19,20 @@ import (
 // 图标被挤到屏幕外，用户看到的就是"没有图标"。
 
 const (
-	gwlStyle      = -16
-	wsCaption     = 0x00C00000
-	wsSysMenu     = 0x00080000
-	wsMinimizeBox = 0x00020000
-	wsMaximizeBox = 0x00010000
+	gwlStyle        = -16
+	wsCaption       = 0x00C00000
+	wsSysMenu       = 0x00080000
+	wsMinimizeBox   = 0x00020000
+	wsMaximizeBox   = 0x00010000
+	wsExNoActivate  = 0x08000000
+	wsExToolWindow  = 0x00000080
+	wsExTransparent = 0x00000020
+	wsExAppWindow   = 0x00040000
+
+	wsExStyle            = -20
+	showWindowNoActivate = 4
+	showWindowHide       = 0
+	hwndTopmost          = ^uintptr(0)
 
 	wmNCLButtonDown = 0x00A1
 	htCaption       = 2
@@ -33,9 +45,13 @@ const (
 )
 
 var (
+	gdi32                  = windows.NewLazySystemDLL("gdi32.dll")
 	procGetWindowLongPtrW  = user32.NewProc("GetWindowLongPtrW")
 	procSetWindowLongPtrW  = user32.NewProc("SetWindowLongPtrW")
 	procSetWindowPosW      = user32.NewProc("SetWindowPos")
+	procCreateEllipticRgn  = gdi32.NewProc("CreateEllipticRgn")
+	procSetWindowRgn       = user32.NewProc("SetWindowRgn")
+	procDeleteObject       = gdi32.NewProc("DeleteObject")
 	procGetAsyncKeyState   = user32.NewProc("GetAsyncKeyState")
 	procGetDoubleClickTime = user32.NewProc("GetDoubleClickTime")
 	procReleaseCapture     = user32.NewProc("ReleaseCapture")
@@ -95,6 +111,38 @@ func restoreCaptionStyle(hwnd uintptr) {
 	style |= wsCaption | wsSysMenu | wsMinimizeBox | wsMaximizeBox
 	setWindowLongPtr(hwnd, gwlStyle, style)
 	notifyFrameChanged(hwnd)
+}
+
+// showSpeechToolbar 显示最顶层、不抢焦点的语音提示窗。
+// x/y/size 都是物理像素；size 必须同时作为宽度和高度，圆形区域才不会被拉成椭圆。
+func showSpeechToolbar(native unsafe.Pointer, x, y, size int) {
+	hwnd := uintptr(native)
+	if hwnd == 0 || size <= 0 {
+		return
+	}
+	// WS_CAPTION 会让系统按最小标题栏宽度把窗口撑到约 131 DIP；以前只按
+	// 84×84 建窗，实际却是 131×84，椭圆区域随之变成横向椭圆（还会被屏幕裁切）。
+	// 先彻底去掉标题栏/边框，再由这里按目标显示器的 DPI 精确设为正方形。
+	setFramelessDockStyle(hwnd)
+	style := getWindowLongPtr(hwnd, wsExStyle)
+	style = (style &^ wsExAppWindow) | wsExNoActivate | wsExToolWindow | wsExTransparent
+	setWindowLongPtr(hwnd, wsExStyle, style)
+	procSetWindowPosW.Call(hwnd, hwndTopmost, uintptr(x), uintptr(y), uintptr(size), uintptr(size),
+		swpNoActivate|swpFrameChanged)
+	// SetWindowRgn 成功后区域归系统所有；失败时才由调用方释放。
+	region, _, _ := procCreateEllipticRgn.Call(0, 0, uintptr(size), uintptr(size))
+	if region != 0 {
+		if r, _, _ := procSetWindowRgn.Call(hwnd, region, 1); r == 0 {
+			procDeleteObject.Call(region)
+		}
+	}
+	procShowWindow.Call(hwnd, showWindowNoActivate)
+}
+
+func hideSpeechToolbar(native unsafe.Pointer) {
+	if native != nil {
+		procShowWindow.Call(uintptr(native), showWindowHide)
+	}
 }
 
 // startWindowDrag 让窗口进入系统的原生拖动循环（与 Wails 自带拖动区同一做法）。
