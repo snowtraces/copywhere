@@ -10,7 +10,8 @@
 // 清屏只推进基线时间，不删除任何消息，历史消息随时可以再被搜索到。
 // 表里也不设条数上限——有了数据库就不需要靠裁剪来控制体积，消息与收藏只增不删。
 //
-// 驱动用 modernc.org/sqlite（纯 Go，不需要 cgo），交叉编译与单文件分发都不受影响。
+// 驱动复用 Windows 自带的 winsqlite3.dll（见 winsqlite3_windows.go），
+// 不再把 SQLite 引擎编进 exe；仍然不需要 cgo，也不额外分发 DLL。
 package store
 
 import (
@@ -22,8 +23,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 const (
@@ -108,7 +107,7 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("store: 创建目录 %s 失败: %w", dir, err)
 	}
-	db, err := sql.Open("sqlite", dsn(path))
+	db, err := sql.Open(sqliteDriverName, dsn(path))
 	if err != nil {
 		return nil, fmt.Errorf("store: 打开数据库失败: %w", err)
 	}
@@ -125,8 +124,7 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(`INSERT INTO meta(key, value) VALUES(?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+	if _, err := db.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)`,
 		"schema_version", fmt.Sprint(schemaVersion)); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: 写入表结构版本失败: %w", err)
@@ -140,14 +138,18 @@ func Open(path string) (*Store, error) {
 
 // ensureColumn 给已存在的表补列（老库升级用）；列已存在时什么都不做。
 func ensureColumn(db *sql.DB, table, column, decl string) error {
-	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	rows, err := db.Query(`PRAGMA table_info(` + quoteSQLiteIdentifier(table) + `)`)
 	if err != nil {
 		return fmt.Errorf("store: 读取表结构失败: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var (
+			cid, notNull, pk int
+			name, declType   string
+			defaultValue     sql.NullString
+		)
+		if err := rows.Scan(&cid, &name, &declType, &notNull, &defaultValue, &pk); err != nil {
 			return fmt.Errorf("store: 读取表结构失败: %w", err)
 		}
 		if name == column {
@@ -163,16 +165,14 @@ func ensureColumn(db *sql.DB, table, column, decl string) error {
 	return nil
 }
 
-// dsn 组装 modernc.org/sqlite 的连接串（WAL + 忙等 + 普通同步）。
+// dsn 返回数据库文件的绝对路径；WAL、busy_timeout 与 synchronous 在驱动
+// 建立连接时统一设置（见 winsqlite3_windows.go）。
 func dsn(path string) string {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		abs = path
 	}
-	return "file:" + filepath.ToSlash(abs) +
-		"?_pragma=busy_timeout(5000)" +
-		"&_pragma=journal_mode(WAL)" +
-		"&_pragma=synchronous(NORMAL)"
+	return abs
 }
 
 // Close 关闭数据库。
@@ -400,8 +400,7 @@ func (s *Store) SetBaseline(ts int64) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.db.Exec(`INSERT INTO meta(key, value) VALUES(?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+	if _, err := s.db.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)`,
 		metaBaselineKey, fmt.Sprint(ts)); err != nil {
 		return fmt.Errorf("store: 写入清屏基线失败: %w", err)
 	}
@@ -475,6 +474,10 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func quoteSQLiteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // favAt 返回收藏时间戳：取消收藏写 0，收藏写当前时间。
