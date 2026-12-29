@@ -117,6 +117,7 @@ type Settings struct {
 	SpeechInput      bool   `json:"speechInput"`
 	SpeechHotkey     string `json:"speechHotkey"`
 	SpeechPreprocess bool   `json:"speechPreprocess"`
+	SpeechSpatial    bool   `json:"speechSpatial"`
 	KVMEnabled       bool   `json:"kvmEnabled"`
 	KVMTouchpad      bool   `json:"kvmTouchpad"`
 	KVMTouchSpeed    int    `json:"kvmTouchSpeed"`
@@ -639,6 +640,7 @@ func (s *Service) Settings() Settings {
 		SpeechInput:      s.cfg.SpeechInput,
 		SpeechHotkey:     speechHotkeyValue(s.cfg.SpeechHotkey),
 		SpeechPreprocess: s.cfg.SpeechPreprocessOn(),
+		SpeechSpatial:    s.cfg.SpeechSpatialOn(),
 		KVMEnabled:       s.cfg.KVMOn(),
 		KVMTouchpad:      s.cfg.KVMTouchpadOn(),
 		KVMTouchSpeed:    s.cfg.KVMTouchpadSpeedPct(),

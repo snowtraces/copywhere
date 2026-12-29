@@ -65,7 +65,9 @@ func TestSpeechOverlaySendsDeviceRateForBackendPreprocessing(t *testing.T) {
 	html := string(raw)
 	for _, want := range []string{
 		"autoGainControl: true",
-		"const wav = encodeWav(samples, rate);",
+		"const wav = encodeWav(channelData, rate);",
+		"channelCount: { exact: 2 }, echoCancellation: false, noiseSuppression: false, autoGainControl: false",
+		`spatial = !!(settings && settings.speechSpatial);`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("语音浮层缺少预处理链路约定: %s", want)

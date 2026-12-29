@@ -367,14 +367,20 @@ func (s *Service) RecognizeSpeech(audioBase64 string) (string, error) {
 }
 
 func runSenseVoice(dllDir, modelPath, tokensPath, wavPath string, preprocess bool) (string, error) {
-	wave, err := readPCM16WAV(wavPath)
+	recording, err := readSpeechWAV(wavPath)
 	if err != nil {
 		return "", err
 	}
 	// 录音按设备原始采样率送入：重采样与抗混叠、去直流、轻声响度归一等预处理
 	// 都在 Go 侧完成，避免浏览器直接丢弃样本造成混叠，也让 DSP 可被单元测试验证。
 	// 设置页关闭后走旧链路（最近邻重采样、不归一），便于 A/B 对比实际识别效果。
-	wave = prepareSpeechForRecognizer(wave, preprocess)
+	var wave speechWave
+	if len(recording.channels) == 2 {
+		// 双麦模式已绕过浏览器单声道降噪，用双通道方向/相干性前端融合成单声道。
+		wave = preprocessSpatialSpeech(recording.channels[0], recording.channels[1], recording.sampleRate)
+	} else {
+		wave = prepareSpeechForRecognizer(speechWave{sampleRate: recording.sampleRate, samples: recording.channels[0]}, preprocess)
+	}
 	sherpaCallMu.Lock()
 	defer sherpaCallMu.Unlock()
 	if err := windows.SetDllDirectory(dllDir); err != nil {
@@ -475,44 +481,12 @@ type speechWave struct {
 }
 
 func readPCM16WAV(path string) (speechWave, error) {
-	data, err := os.ReadFile(path)
+	recording, err := readSpeechWAV(path)
 	if err != nil {
 		return speechWave{}, err
 	}
-	if len(data) < 44 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
-		return speechWave{}, fmt.Errorf("录音 WAV 格式无效")
-	}
-	var format, channels, bits uint16
-	var rate uint32
-	var pcm []byte
-	for at := 12; at+8 <= len(data); {
-		name := string(data[at : at+4])
-		size := int(binary.LittleEndian.Uint32(data[at+4 : at+8]))
-		start := at + 8
-		if size < 0 || start+size > len(data) {
-			return speechWave{}, fmt.Errorf("录音 WAV 数据截断")
-		}
-		chunk := data[start : start+size]
-		switch name {
-		case "fmt ":
-			if len(chunk) < 16 {
-				return speechWave{}, fmt.Errorf("WAV fmt 区块无效")
-			}
-			format = binary.LittleEndian.Uint16(chunk[0:2])
-			channels = binary.LittleEndian.Uint16(chunk[2:4])
-			rate = binary.LittleEndian.Uint32(chunk[4:8])
-			bits = binary.LittleEndian.Uint16(chunk[14:16])
-		case "data":
-			pcm = chunk
-		}
-		at = start + size + size%2
-	}
-	if format != 1 || channels != 1 || bits != 16 || rate == 0 || len(pcm) < 2 || len(pcm)%2 != 0 {
+	if len(recording.channels) != 1 {
 		return speechWave{}, fmt.Errorf("录音需为 16 位单声道 PCM WAV")
 	}
-	samples := make([]float32, len(pcm)/2)
-	for i := range samples {
-		samples[i] = float32(int16(binary.LittleEndian.Uint16(pcm[i*2:i*2+2]))) / 32768
-	}
-	return speechWave{sampleRate: int(rate), samples: samples}, nil
+	return speechWave{sampleRate: recording.sampleRate, samples: recording.channels[0]}, nil
 }

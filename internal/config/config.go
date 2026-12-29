@@ -25,6 +25,7 @@ type Config struct {
 	SpeechInput      bool       `json:"speech_input"`                    // 全局语音输入，默认关闭
 	SpeechHotkey     string     `json:"speech_hotkey"`                   // ctrl / shift / ctrl_space / alt
 	SpeechPreprocess *bool      `json:"speech_preprocess,omitempty"`     // 识别前音频预处理（去直流/抗混叠/响度归一），缺省开启
+	SpeechSpatial    *bool      `json:"speech_spatial,omitempty"`        // 双麦空间近场（实验性，需双声道麦克风，缺省关闭）
 	ShellMenu        *bool      `json:"shell_menu,omitempty"`            // 资源管理器右键菜单「用 copywhere 发送」（缺省开启）
 	AnnounceSec      int        `json:"announce_interval_sec"`           // 可被发现窗口内的广播间隔（秒）
 	PeerTTLSec       int        `json:"peer_ttl_sec"`                    // 节点存活时长（秒）
@@ -125,6 +126,11 @@ func Default() (*Config, error) {
 // 旧版 config.json 没有该字段时升级后默认享受增强链路；显式 false = 回到旧版。
 func (c *Config) SpeechPreprocessOn() bool {
 	return c.SpeechPreprocess == nil || *c.SpeechPreprocess
+}
+
+// SpeechSpatialOn 返回实验性双麦空间近场模式是否启用，字段缺省即关闭。
+func (c *Config) SpeechSpatialOn() bool {
+	return c.SpeechSpatial != nil && *c.SpeechSpatial
 }
 
 // DefaultPath 返回默认配置文件路径：~/.copywhere/config.json。

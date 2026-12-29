@@ -2172,6 +2172,7 @@ function fillSettings(s) {
   $("cfgSpeechInput").checked = !!s.speechInput;
   $("cfgSpeechHotkey").value = s.speechHotkey || "ctrl";
   $("cfgSpeechPreprocess").checked = s.speechPreprocess !== false;
+  $("cfgSpeechSpatial").checked = !!s.speechSpatial;
   $("cfgShellMenu").checked = !!s.shellMenu;
   $("cfgKvmEnabled").checked = !!s.kvmEnabled;
   $("cfgKvmTouchpad").checked = !!s.kvmTouchpad;
@@ -2254,6 +2255,7 @@ async function saveSettings() {
   setIf("speech_input", $("cfgSpeechInput").checked, !!s.speechInput);
   setIf("speech_hotkey", $("cfgSpeechHotkey").value, s.speechHotkey || "ctrl");
   setIf("speech_preprocess", $("cfgSpeechPreprocess").checked, s.speechPreprocess !== false);
+  setIf("speech_spatial", $("cfgSpeechSpatial").checked, !!s.speechSpatial);
   setIf("shell_menu", $("cfgShellMenu").checked, !!s.shellMenu);
   setIf("kvm_enabled", $("cfgKvmEnabled").checked, !!s.kvmEnabled);
   setIf("kvm_touchpad_gestures", $("cfgKvmTouchpad").checked, !!s.kvmTouchpad);

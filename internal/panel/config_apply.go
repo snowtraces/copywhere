@@ -84,6 +84,13 @@ func ApplyConfig(core Core, cfg *config.Config, cfgPath string, in map[string]an
 			errs = append(errs, "speech_preprocess 需要布尔值")
 		}
 	}
+	if v, ok := in["speech_spatial"]; ok {
+		if bv, ok := v.(bool); ok {
+			cfg.SpeechSpatial = &bv
+		} else {
+			errs = append(errs, "speech_spatial 需要布尔值")
+		}
+	}
 	// 资源管理器右键菜单：开关即注册/注销（HKCU 项），失败则整体不落盘
 	oldShellMenu := cfg.ShellMenu
 	shellMenuChanged := false

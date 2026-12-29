@@ -81,6 +81,11 @@ F10 原本没有业务用途。
 - 松开后停止轨道、断开节点并关闭 `AudioContext`；保留 `AudioContext` 的**设备原始采样率**
   编码为 16 位单声道 PCM WAV，再 base64 交给 Go 的 `RecognizeSpeech`。浏览器不做重采样，
   避免最近邻抽样把 8 kHz 以上的高频噪声混叠折回语音频段。
+- 设置页开启「双麦空间近场（实验性）」后，`getUserMedia` 改为请求
+  `{channelCount:{exact:2}, echoCancellation:false, noiseSuppression:false, autoGainControl:false}`。
+  实测 Chromium 只要打开 AEC/NS/AGC 中任一项，即便约束返回 2 声道，两个声道也会完全
+  相同；因此空间模式必须关闭这三项。浮层按真实 `getSettings().channelCount` 收集 1/2 声道，
+  写成多声道 PCM WAV；`exact:2` 失败时自动回退现有单声道约束。
 - 每次开始创建独立 attempt 对象，异步回调通过对象身份与 `generation` 记号避免
   「已取消但迟到的结果」污染下一轮；取消时先取消动画帧，再释放所有音频资源。
 - 当前一次只允许一个识别任务：`processing` 期间再次按快捷键不会开始新录音（见已知限制）。
@@ -136,6 +141,12 @@ F10 原本没有业务用途。
       `-66 dBFS` 绝对门限的活动帧，把有效语音 RMS 向约 `-20 dBFS`（0.10）的目标提升；
      最大增益约 `+24 dB`，并受 `0.96` 峰值上限约束（不削波、不用软失真）。已经足够响的
      输入、数字静音与极低电平底噪不放大；它不是动态压缩、噪声门或降噪器。
+- 若 WAV 是双声道，`runSenseVoice` 改走 `preprocessSpatialSpeech`（`speech_spatial.go`）：
+  两路各自去直流并重采样到 16 kHz；用归一化互相关估计整段录音的主导 TDOA（±24 样本），
+  512 点 STFT / 50% 重叠，按主导方向做频域相位对齐，并用双声道复相干性与方向相位差
+  做软掩模（最低 -26 dB），最后融合为单声道并做响度归一。它假设“按住快捷键先说话的
+  最近者/主导者”占能量优势，**只能按方向和相干性筛选，不能可靠测物理距离**；同一方向
+  的远处说话人、强混响与强非稳噪声仍可能通过。双麦模式关闭时完全走原单声道链路。
 - `runSenseVoice` 在 `sherpaCallMu` 下用 `SetDllDirectory` 加载
   `onnxruntime.dll`、`sherpa-onnx-c-api.dll`，通过 `LoadDLL`/`FindProc` 调用
   `SherpaOnnxCreateOfflineRecognizer` 等 C API；模型、词表路径与配置布局对应
@@ -211,6 +222,8 @@ F10 原本没有业务用途。
   动态压缩；杂音很强、混响明显、方言/口音和多说话人仍没有特殊优化。浏览器侧继续使用
   `echoCancellation`、`noiseSuppression`、`autoGainControl`，不做额外谱减或噪声门，
   避免损伤轻声辅音。
+- 双麦空间近场为实验性原型：依赖设备暴露 ≥2 个输入声道且需绕过浏览器 AEC/NS/AGC；
+  目前没有真实房间数据标定，不能保证消除同方向或强混响的远处人声。
 - 为让单独 Alt 不触发系统菜单，主窗口内 F10 不再作为菜单激活键（本就是无原生菜单的 frameless UI）。
 - 语音文本仅做空白/纯标点过滤，不做标点修复、润色或敏感词过滤。
 
@@ -222,6 +235,8 @@ F10 原本没有业务用途。
 - `speech_overlay_test.go`：各 DPI/负坐标/缺省 scale 的 `placeSpeechOverlay` 与右下 100 DIP 约束。
 - `speech_audio_test.go`：重采样通带增益、10 kHz 抗混叠抑制、16 kHz 原样复制；
   去直流、轻声归一、数字静音与尖峰保护；48 kHz 轻声输入端到端电平。
+- `speech_spatial_test.go`：双声道 WAV 解码、时移估计、同相双声道重建、对偏向另一方向的
+  干扰源抑制。
 - `speech_runtime_test.go`：原子快照读取不被配置锁阻塞、保存判空/刷新、资源后台准备不阻塞保存与失败后重试。
 - `speech_integrity_windows_test.go`：SHA-256 校验、错误内容不覆盖旧文件、缓存随 size/mtime 失效、固定 revision。
 - `speech_text_test.go`：纯标点/符号丢弃、有效文本 trim 后注入。

@@ -325,20 +325,44 @@ async function startAttempt() {
   generation++;
   const a = {
     stream: null, ctx: null, source: null, processor: null, analyser: null,
-    chunks: [], raf: 0, timeBuf: null, sampleRate: 0,
+    chunks: [], channels: 1, raf: 0, timeBuf: null, sampleRate: 0,
   };
   attempt = a;
   setState("starting", "准备中");
 
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
+    let spatial = false;
+    try {
+      const settings = await call("Settings");
+      spatial = !!(settings && settings.speechSpatial);
+    } catch (_) {}
+    if (attempt !== a) return;
+    const normalAudio = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+    let stream;
+    if (spatial) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: { exact: 2 }, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        });
+      } catch (_) {
+        if (attempt !== a) return;
+        stream = await navigator.mediaDevices.getUserMedia({ audio: normalAudio });
+      }
+    } else {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: normalAudio });
+    }
     if (attempt !== a) {
       stream.getTracks().forEach(track => track.stop());
       return;
     }
     a.stream = stream;
+    try {
+      const track = stream.getAudioTracks()[0];
+      const settings = track && track.getSettings ? track.getSettings() : {};
+      a.channels = Math.max(1, Math.min(2, Number(settings.channelCount) || 1));
+    } catch (_) {
+      a.channels = 1;
+    }
     const ctx = new AudioContext();
     a.ctx = ctx;
     if (ctx.state === "suspended") await ctx.resume();
@@ -350,10 +374,14 @@ async function startAttempt() {
     a.analyser.fftSize = 256;
     a.analyser.smoothingTimeConstant = 0.66;
     a.timeBuf = new Uint8Array(a.analyser.fftSize);
-    a.processor = ctx.createScriptProcessor(4096, 1, 1);
+    a.processor = ctx.createScriptProcessor(4096, a.channels, 1);
     a.processor.onaudioprocess = event => {
       if (attempt !== a) return;
-      a.chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+      const frame = new Array(a.channels);
+      for (let channel = 0; channel < a.channels; channel++) {
+        frame[channel] = new Float32Array(event.inputBuffer.getChannelData(channel));
+      }
+      a.chunks.push(frame);
       event.outputBuffer.getChannelData(0).fill(0);
     };
     a.source.connect(a.analyser);
@@ -371,28 +399,35 @@ async function startAttempt() {
   }
 }
 
-function encodeWav(samples, sampleRate) {
-  const buffer = new ArrayBuffer(44 + samples.length * 2);
+function encodeWav(channels, sampleRate) {
+  const frameCount = channels[0].length;
+  const channelCount = channels.length;
+  const bytesPerFrame = channelCount * 2;
+  const buffer = new ArrayBuffer(44 + frameCount * bytesPerFrame);
   const view = new DataView(buffer);
   const put = (offset, text) => {
     for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
   };
   put(0, "RIFF");
-  view.setUint32(4, 36 + samples.length * 2, true);
+  view.setUint32(4, 36 + frameCount * bytesPerFrame, true);
   put(8, "WAVE");
   put(12, "fmt ");
   view.setUint32(16, 16, true);
   view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
+  view.setUint16(22, channelCount, true);
   view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
+  view.setUint32(28, sampleRate * bytesPerFrame, true);
+  view.setUint16(32, bytesPerFrame, true);
   view.setUint16(34, 16, true);
   put(36, "data");
-  view.setUint32(40, samples.length * 2, true);
-  for (let i = 0; i < samples.length; i++) {
-    const sample = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(44 + i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+  view.setUint32(40, frameCount * bytesPerFrame, true);
+  let at = 44;
+  for (let i = 0; i < frameCount; i++) {
+    for (let channel = 0; channel < channelCount; channel++) {
+      const sample = Math.max(-1, Math.min(1, channels[channel][i]));
+      view.setInt16(at, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+      at += 2;
+    }
   }
   return buffer;
 }
@@ -420,12 +455,16 @@ async function finishAttempt() {
   }
 
   const rate = a.sampleRate;
-  const total = a.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  const samples = new Float32Array(total);
-  let offset = 0;
-  for (const chunk of a.chunks) {
-    samples.set(chunk, offset);
-    offset += chunk.length;
+  const channelData = [];
+  for (let channel = 0; channel < a.channels; channel++) {
+    const total = a.chunks.reduce((sum, frame) => sum + frame[channel].length, 0);
+    const samples = new Float32Array(total);
+    let offset = 0;
+    for (const frame of a.chunks) {
+      samples.set(frame[channel], offset);
+      offset += frame[channel].length;
+    }
+    channelData.push(samples);
   }
   cleanupAttempt(a);
 
@@ -433,7 +472,7 @@ async function finishAttempt() {
   setState("thinking", "识别中");
   try {
     // 保留设备原始采样率交给 Go 侧带限重采样；浏览器不做会混叠的最近邻抽样。
-    const wav = encodeWav(samples, rate);
+    const wav = encodeWav(channelData, rate);
     const text = await call("RecognizeSpeech", toBase64(wav));
     if (token !== generation) return;
     if (!text) {

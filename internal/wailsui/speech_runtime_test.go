@@ -86,6 +86,36 @@ func TestSpeechPreprocessSettingDefaultsOnAndCanBeToggled(t *testing.T) {
 	}
 }
 
+func TestSpeechSpatialSettingDefaultsOffAndCanBeToggled(t *testing.T) {
+	s, _, cfg := newTestService(t)
+	if s.Settings().SpeechSpatial || cfg.SpeechSpatialOn() {
+		t.Fatal("双麦空间近场默认应关闭")
+	}
+	if err := s.SaveSettings(map[string]any{"speech_spatial": true}); err != nil {
+		t.Fatalf("开启双麦空间近场: %v", err)
+	}
+	if !s.Settings().SpeechSpatial || !cfg.SpeechSpatialOn() {
+		t.Fatal("保存 speech_spatial=true 后设置页与运行时配置都应开启")
+	}
+	data, err := os.ReadFile(cfg.Path)
+	if err != nil {
+		t.Fatalf("读取落盘配置: %v", err)
+	}
+	var onDisk config.Config
+	if err := json.Unmarshal(data, &onDisk); err != nil {
+		t.Fatalf("解析落盘配置: %v", err)
+	}
+	if !onDisk.SpeechSpatialOn() {
+		t.Fatal("开启双麦空间近场应落盘到 config.json")
+	}
+	if err := s.SaveSettings(map[string]any{"speech_spatial": false}); err != nil {
+		t.Fatalf("关闭双麦空间近场: %v", err)
+	}
+	if s.Settings().SpeechSpatial || cfg.SpeechSpatialOn() {
+		t.Fatal("保存 speech_spatial=false 后应关闭双麦空间近场")
+	}
+}
+
 func TestSaveSettingsSchedulesSpeechAssetsWithoutBlocking(t *testing.T) {
 	t.Setenv("AppData", t.TempDir())
 	s, _, _ := newTestService(t)

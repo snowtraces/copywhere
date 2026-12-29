@@ -151,9 +151,14 @@ func TestSpeechPreprocessToggleWired(t *testing.T) {
 	if !strings.Contains(html, `id="cfgSpeechPreprocess"`) {
 		t.Fatal("设置页缺少识别前音频预处理开关")
 	}
+	if !strings.Contains(html, `id="cfgSpeechSpatial"`) {
+		t.Fatal("设置页缺少双麦空间近场开关")
+	}
 	for _, want := range []string{
 		`$("cfgSpeechPreprocess").checked = s.speechPreprocess !== false;`,
 		`setIf("speech_preprocess", $("cfgSpeechPreprocess").checked, s.speechPreprocess !== false);`,
+		`$("cfgSpeechSpatial").checked = !!s.speechSpatial;`,
+		`setIf("speech_spatial", $("cfgSpeechSpatial").checked, !!s.speechSpatial);`,
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js 缺少音频预处理开关接线: %s", want)
