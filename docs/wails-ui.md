@@ -284,7 +284,7 @@ v0.7.0 引入 SQLite 消息库时曾内嵌 `modernc.org/sqlite` 纯 Go 引擎，
 
 ```powershell
 # 主产物（唯一发布文件）
-$v = "v0.7.1"
+$v = "v0.7.2"
 go build -trimpath -tags production -ldflags "-s -w -H windowsgui -X copywhere/internal/app.Version=$v -X main.buildFlavor=gui" `
   -o copywhere-$v-windows-amd64.exe ./cmd/copywhere
 

@@ -94,7 +94,7 @@ git clone <本仓库>
 cd copywhere
 
 # 发布构建（唯一产物：GUI 子系统，双击不弹控制台）
-$v = "v0.7.1"
+$v = "v0.7.2"
 go build -trimpath -tags production -ldflags "-s -w -H windowsgui -X copywhere/internal/app.Version=$v -X main.buildFlavor=gui" `
   -o copywhere-$v-windows-amd64.exe ./cmd/copywhere
 
