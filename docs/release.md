@@ -6,11 +6,11 @@ gh CLI（仅创建 GitHub Release 需要；也可用 `GH_TOKEN` 环境变量替�
 ## 1. 整理版本内容
 
 - 确认所有待发布改动已合入 `main` 并推送。
-- 更新 `CHANGELOG.md`：把"未发布"小节改为 `## vX.Y.Z (YYYY-MM-DD)`，整理条目
-  （新增 / 修复 / 其他）；若无破坏性变更，次版本号 +1（`v0.2.0 → v0.2.1`），
-  有新功能模块可升次版本号（如 KVM 加入即 `v0.1 → v0.2`）。
-- 同步检查 `README.md`、`docs/protocol.md` 中的阈值、端口、配置项、协议字段
-  是否与代码一致。
+- 在 `CHANGELOG.md` 顶部新增 `## vX.Y.Z (YYYY-MM-DD)` 小节，整理条目
+  （新增 / 修复 / 其他）；若无破坏性变更，修订号 +1（`v0.2.0 → v0.2.1`），
+  有新功能可升次版本号（如 KVM 加入即 `v0.1 → v0.2`）。
+- 同步检查 README、`docs/usage.md`、`docs/configuration.md` 与 `docs/protocol.md`
+  中的阈值、端口、配置项和协议字段是否与代码一致。
 
 ## 2. 质量门禁
 
@@ -34,7 +34,7 @@ goversioninfo -o cmd/copywhere/rsrc_windows_amd64.syso cmd/copywhere/versioninfo
 这一步确保 exe 属性页中的文件版本与产品版本匹配发布版本；只设置 Go 的 `-ldflags` 版本
 不会更新 Windows 资源属性。
 
-发布主产物是**一个** GUI 子系统 exe（双击不弹控制台）；命令行也用同一个 exe。
+发布主产物是**一个** GUI 子系统 exe（双击不弹控制台），命令行也用同一个 exe。
 默认关闭语音输入时不加载或下载 sherpa-onnx DLL；开启后程序动态加载下载到
 `%AppData%\copywhere\dll` 的 DLL，并把 SenseVoice 模型保存在
 `%AppData%\copywhere\models\SenseVoice-Small`。语音输入的状态机、固定模型 revision/SHA-256、
@@ -42,8 +42,7 @@ goversioninfo -o cmd/copywhere/rsrc_windows_amd64.syso cmd/copywhere/versioninfo
 消息库直接复用 Windows 自带的 `winsqlite3.dll`（Windows 10 1803+ / 11 的系统目录），
 发布包不附带 SQLite DLL。
 窗口实例在跑时经命名管道委派给它执行并等待结果，没有实例时进程内独立执行。
-脚本取输出请用管道（`| Out-File`），不要用 `>`。可选的第二个产物是控制台子系统版本，
-供需要 `>` 重定向或裸退出码的脚本使用。
+脚本取输出请用管道（`| Out-File`），不要用 `>`。
 
 ```powershell
 $v = "vX.Y.Z"   # 与 CHANGELOG / git tag 保持一致
@@ -110,6 +109,7 @@ gh release view vX.Y.Z    # 确认 tag、说明、资产齐全
 ## 快速检查清单
 
 - [ ] CHANGELOG 已定稿（版本号 + 日期）
+- [ ] README 与使用、配置、协议文档中的事实已同步
 - [ ] build / test / vet / gofmt 全部通过
 - [ ] 产物 version 输出正确
 - [ ] tag 已推送（`git ls-remote --tags origin` 可见）

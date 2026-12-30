@@ -223,7 +223,7 @@ func (c *Config) ShellMenuOn() bool {
 }
 
 // KVMTouchpadOn 返回触控板手势识别是否启用（实验性，缺省关闭）。
-// 见 docs/touchpad-gesture-rawinput-plan.md：影子监听方案，本机窗口仍会滚动。
+// 见 docs/touchpad.md：影子监听方案，本机窗口仍会滚动。
 func (c *Config) KVMTouchpadOn() bool {
 	return c.KVMTouchpad != nil && *c.KVMTouchpad
 }

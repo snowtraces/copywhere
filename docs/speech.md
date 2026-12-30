@@ -1,7 +1,7 @@
 # 语音输入设计（SenseVoice 离线识别）
 
-> 自 **v0.7.0** 起提供，仅支持 Windows。本文说明交互、快捷键状态机、圆形提示层、
-> 录音与离线识别链路、模型资源校验及已知限制。
+自 v0.7.0 起提供，仅支持 Windows。使用说明见[使用指南](usage.md#语音输入)；本文说明快捷键状态机、
+圆形提示层、录音与离线识别链路、模型资源校验及已知限制。
 
 ## 1. 目标与范围
 
@@ -109,7 +109,7 @@ F10 原本没有业务用途。
 
 | 接口 | 作用 |
 | --- | --- |
-| `SaveSettings({speech_input, speech_hotkey, speech_preprocess})` | 校验、落盘并刷新原子快照；开启后后台准备资源，立即返回 |
+| `SaveSettings({speech_input, speech_hotkey, speech_preprocess, speech_spatial})` | 校验、落盘并刷新原子快照；开启后后台准备资源，立即返回 |
 | `SpeechAssetsStatus()` | 返回 `{enabled, modelReady, modelBytes, dllReady, dllFiles, dllBytes}` |
 | `PrepareSpeechAssets()` | 串行准备模型、词表与 DLL（状态页/`RecognizeSpeech` 共用） |
 | `RecognizeSpeech(base64Wav)` | 检查开关与资源，解码临时 WAV，调用 SenseVoice，返回原始文本 |
@@ -130,8 +130,8 @@ F10 原本没有业务用途。
 - `runSenseVoice` 先调用 `preprocessSpeechWave`（`speech_audio.go`）做识别前音频预处理，
   输出始终为 16 kHz 单声道；正常响度音频不会被衰减，数字静音保持静音。设置页
   「语音输入 → 识别前音频预处理」默认开启，对应 `speech_preprocess=true`；关闭时
-  `prepareSpeechForRecognizer` 走旧链路：最近邻抽样到 16 kHz、不做滤波或响度归一，
-  仅用于关闭/开启对比，下一次录音生效。旧版 `config.json` 没有该字段时默认开启。
+  `prepareSpeechForRecognizer` 使用最近邻抽样到 16 kHz、不做滤波或响度归一，
+  仅用于关闭/开启对比，下一次录音生效。
   1. **去直流与低频**：先在原始采样率上减去均值，再过 30 Hz 一阶高通（DC blocker），
      去掉直流偏置、话筒隆隆声与超低频噪声。
   2. **带限重采样**：Hann 窗 sinc 插值到 16 kHz（半径 24 个输入样本、1024 个分数相位，
@@ -171,7 +171,7 @@ F10 原本没有业务用途。
 
 目录（`os.UserConfigDir()` → `%AppData%\copywhere`）：
 
-```
+```text
 %AppData%\copywhere\
   models\SenseVoice-Small\model.int8.onnx   # 原始下载名 model_q8.onnx
   models\SenseVoice-Small\tokens.txt
@@ -189,7 +189,7 @@ F10 原本没有业务用途。
 | sherpa-onnx v1.13.8 win-x64 运行时归档 | — | `6dffdc715a4465b989446a6105265d2cb345e7101591a17d35534b6758f6e8dff` |
 
 - 模型/词表来自 ModelScope `xiaowangge/sherpa-onnx-sense-voice-small`，下载地址固定到
-  revision `86e8419945232992ca39d11fe98ede736531b977`（不再跟随可变 `master`）。
+  revision `86e8419945232992ca39d11fe98ede736531b977`。
 - 运行时归档下载自 `k2-fsa/sherpa-onnx` v1.13.8 的官方 GitHub Release，失败时依次尝试镜像；
   仅按固定文件名从 tar.bz2 提取上述 3 个 DLL。
 - 下载先写 `<path>.download`，校验大小下限 + SHA-256 通过后才原子替换正式文件；
@@ -224,7 +224,7 @@ F10 原本没有业务用途。
   避免损伤轻声辅音。
 - 双麦空间近场为实验性原型：依赖设备暴露 ≥2 个输入声道且需绕过浏览器 AEC/NS/AGC；
   目前没有真实房间数据标定，不能保证消除同方向或强混响的远处人声。
-- 为让单独 Alt 不触发系统菜单，主窗口内 F10 不再作为菜单激活键（本就是无原生菜单的 frameless UI）。
+- 主窗口没有原生菜单；为避免单独 Alt 触发系统菜单，F10 不激活系统菜单。
 - 语音文本仅做空白/纯标点过滤，不做标点修复、润色或敏感词过滤。
 
 ## 9. 验证
@@ -254,5 +254,5 @@ go test ./...
 主窗口与其他应用中按住 Alt / Shift / Ctrl / Ctrl+Space、组合键不产生文本、
 单独标点的识别结果不输出、取消录音后无迟到文本。
 
-更完整的发布/构建信息见 [release.md](release.md)；桌面壳与 Wails 架构见
-[wails-ui.md](wails-ui.md)。
+更完整的发布/构建信息见[版本发布流程](release.md)；桌面壳与 Wails 架构见
+[桌面窗口与架构](desktop.md)。

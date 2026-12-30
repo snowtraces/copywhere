@@ -725,7 +725,7 @@ func (a *App) SetTouchpadSpeed(pct int) {
 }
 
 // SetTouchpadGestures 热启用/停用触控板手势识别（实验性）。
-// 见 docs/touchpad-gesture-rawinput-plan.md：影子监听方案，仅 KVM 主控
+// 见 docs/touchpad.md：影子监听方案，仅 KVM 主控
 // 接管期间把识别出的双指滚动转发给副机，本机窗口仍会滚动。
 func (a *App) SetTouchpadGestures(on bool) {
 	input.SetTouchpadGestures(on)
